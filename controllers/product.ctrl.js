@@ -66,7 +66,7 @@ exports.addProduct = async (req, res) => {
         costPrice ? costPrice.toString().replace(/\D/g, "") : 0,
         dealerPrice ? dealerPrice.toString().replace(/\D/g, "") : 0,
         retailPrice ? retailPrice.toString().replace(/\D/g, "") : 0,
-        warranty || "36 Tháng",
+        warranty,
         note || "",
       ],
     );
@@ -97,12 +97,10 @@ exports.addProduct = async (req, res) => {
     // Tuyệt chiêu: Dịch lỗi khô khan của MySQL thành câu chữ thân thiện cho nhân viên
     if (err.code === "ER_DUP_ENTRY") {
       if (err.message.includes("serial")) {
-        return res
-          .status(400)
-          .json({
-            error:
-              "Lỗi: Một trong các mã Serial (S/N) này đã tồn tại trong hệ thống!",
-          });
+        return res.status(400).json({
+          error:
+            "Lỗi: Một trong các mã Serial (S/N) này đã tồn tại trong hệ thống!",
+        });
       }
       if (err.message.includes("sku")) {
         return res

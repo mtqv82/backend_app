@@ -26,43 +26,34 @@ exports.processCheckout = async (req, res) => {
     await connection.beginTransaction();
 
     let customerId = null;
+    let existing = [];
 
-    const isWalkIn =
-      cusName.toLowerCase() === "khách lẻ" && !cusPhone && !cusAddress;
+    // Chỉ tìm trong danh bạ nếu khách CÓ ĐỂ LẠI SỐ ĐIỆN THOẠI
+    if (cusPhone) {
+      const [rows] = await connection.query(
+        `SELECT id FROM customers WHERE phone = ? LIMIT 1`,
+        [cusPhone],
+      );
+      existing = rows;
+    }
 
-    if (!isWalkIn) {
-      let existing = [];
-      if (cusPhone) {
-        const [rows] = await connection.query(
-          `SELECT id, address FROM customers WHERE phone = ? LIMIT 1`,
-          [cusPhone],
-        );
-        existing = rows;
-      } else if (rawName && rawName.toLowerCase() !== "khách lẻ") {
-        const [rows] = await connection.query(
-          `SELECT id, address FROM customers WHERE name = ? LIMIT 1`,
-          [rawName],
-        );
-        existing = rows;
-      }
-
-      if (existing.length > 0) {
-        customerId = existing[0].id;
-        if (cusAddress) {
-          await connection.query(
-            `UPDATE customers SET name = ?, phone = COALESCE(NULLIF(?, ''), phone), address = ? WHERE id = ?`,
-            [cusName, cusPhone, cusAddress, customerId],
-          );
-        }
-      } else {
-        const code = "KH" + String(Date.now()).slice(-6);
-        const [cusRes] = await connection.query(
-          `INSERT INTO customers (customer_code, name, phone, address, customer_type)
-           VALUES (?, ?, ?, ?, 'Khách lẻ')`,
-          [code, cusName, cusPhone, cusAddress],
-        );
-        customerId = cusRes.insertId;
-      }
+    if (existing.length > 0) {
+      // Tồn tại SĐT -> Dùng lại khách cũ
+      customerId = existing[0].id;
+      await connection.query(
+        `UPDATE customers SET name = ?, address = ? WHERE id = ?`,
+        [cusName, cusAddress, customerId],
+      );
+    } else {
+      // Không nhập SĐT (Khách lẻ) HOẶC SĐT mới tinh -> BẮT BUỘC TẠO DÒNG MỚI
+      const code =
+        "KH" + String(Date.now()).slice(-6) + Math.floor(Math.random() * 10);
+      const [cusRes] = await connection.query(
+        `INSERT INTO customers (customer_code, name, phone, address, customer_type)
+         VALUES (?, ?, ?, ?, 'Khách lẻ')`,
+        [code, cusName, cusPhone, cusAddress],
+      );
+      customerId = cusRes.insertId;
     }
 
     const [invResult] = await connection.query(

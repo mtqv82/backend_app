@@ -65,6 +65,7 @@ exports.getInvoices = async (req, res) => {
     res.status(500).json({ error: err.message });
   }
 };
+
 exports.getInvoiceDetailById = async (req, res) => {
   try {
     const sql = `
@@ -97,46 +98,63 @@ exports.getCustomerHistory = async (req, res) => {
         i.debt_amount, 
         i.created_at,
         i.note,
-        (
-          -- Giữ nguyên chuỗi để in ra bảng (như cũ)
-          SELECT GROUP_CONCAT(CONCAT('- ', d.qty, 'x ', d.product_name) SEPARATOR '\\n')
-          FROM invoice_details d
-          WHERE d.invoice_id = i.id
-        ) as items_list,
-        (
-          -- TẠO MẢNG JSON CHUẨN ĐỂ ĐỔI TRẢ HÀNG
-          SELECT JSON_ARRAYAGG(
-            JSON_OBJECT(
-              'sku', d.product_sku,
-              'name', d.product_name,
-              'qty', d.qty,
-              'price', d.price,
-              'serials', d.serials 
-            )
-          )
-          FROM invoice_details d
-          WHERE d.invoice_id = i.id
-        ) as raw_items
+        d.product_sku,
+        d.product_name,
+        d.qty,
+        d.price,
+        d.serials
       FROM invoices i 
+      LEFT JOIN invoice_details d ON i.id = d.invoice_id
       WHERE i.customer_phone = ? 
       ORDER BY i.created_at DESC
     `;
     const [rows] = await db.query(sql, [phone]);
 
-    // Đảm bảo raw_items luôn được parse thành mảng object nếu MySQL trả về chuỗi JSON
-    const formattedRows = rows.map(row => {
-      if (typeof row.raw_items === 'string') {
-        try { row.raw_items = JSON.parse(row.raw_items); } catch (e) { }
+    const invoiceMap = {};
+    const formattedRows = [];
+
+    rows.forEach((row) => {
+      if (!invoiceMap[row.id]) {
+        invoiceMap[row.id] = {
+          id: row.id,
+          final_total: row.final_total,
+          debt_amount: row.debt_amount,
+          created_at: row.created_at,
+          note: row.note,
+          items_list: "",
+          raw_items: [],
+        };
+        formattedRows.push(invoiceMap[row.id]);
       }
-      // Xử lý parse cột serials bên trong từng item nếu đang lưu dạng chuỗi JSON
-      if (Array.isArray(row.raw_items)) {
-        row.raw_items.forEach(item => {
-          if (typeof item.serials === 'string') {
-            try { item.serials = JSON.parse(item.serials); } catch (e) { item.serials = []; }
+
+      if (row.product_sku) {
+        let parsedSerials = [];
+        if (typeof row.serials === "string") {
+          try {
+            parsedSerials = JSON.parse(row.serials);
+          } catch (e) {
+            parsedSerials = [];
           }
+        } else if (Array.isArray(row.serials)) {
+          parsedSerials = row.serials;
+        }
+
+        invoiceMap[row.id].raw_items.push({
+          sku: row.product_sku,
+          name: row.product_name,
+          qty: row.qty,
+          price: row.price,
+          serials: parsedSerials,
         });
       }
-      return row;
+    });
+
+    formattedRows.forEach((inv) => {
+      if (inv.raw_items.length > 0) {
+        inv.items_list = inv.raw_items
+          .map((item) => `- ${item.qty}x ${item.name}`)
+          .join("\n");
+      }
     });
 
     res.json(formattedRows);
@@ -156,36 +174,40 @@ exports.returnInvoiceItems = async (req, res) => {
     }
 
     let totalRefund = 0;
-    const today = new Date().toLocaleDateString('vi-VN');
+    const today = new Date().toLocaleDateString("vi-VN");
 
     for (let item of itemsToReturn) {
       if (item.qty <= 0) throw new Error("Số lượng trả phải lớn hơn 0!");
 
       const [invDetails] = await conn.query(
         "SELECT qty, price FROM invoice_details WHERE invoice_id = ? AND product_sku = ?",
-        [invoiceId, item.sku]
+        [invoiceId, item.sku],
       );
 
       if (invDetails.length === 0) {
-        throw new Error(`Sản phẩm ${item.sku} không tồn tại trong hóa đơn này!`);
+        throw new Error(
+          `Sản phẩm ${item.sku} không tồn tại trong hóa đơn này!`,
+        );
       }
 
       const boughtQty = invDetails[0].qty;
       const originalPrice = invDetails[0].price;
 
       if (item.qty > boughtQty) {
-        throw new Error(`Số lượng trả (${item.qty}) lớn hơn số lượng đã mua (${boughtQty})!`);
+        throw new Error(
+          `Số lượng trả (${item.qty}) lớn hơn số lượng đã mua (${boughtQty})!`,
+        );
       }
 
-      await conn.query(
-        "UPDATE products SET stock = stock + ? WHERE sku = ?",
-        [item.qty, item.sku]
-      );
+      await conn.query("UPDATE products SET stock = stock + ? WHERE sku = ?", [
+        item.qty,
+        item.sku,
+      ]);
 
       if (item.serials && item.serials.length > 0) {
         await conn.query(
           "UPDATE product_serials SET status = 'IN_STOCK', invoice_id = NULL WHERE serial_number IN (?) AND product_sku = ?",
-          [item.serials, item.sku]
+          [item.serials, item.sku],
         );
       }
 
@@ -203,27 +225,30 @@ exports.returnInvoiceItems = async (req, res) => {
          SET qty = ?, 
              product_name = ${queryUpdateName} 
          WHERE invoice_id = ? AND product_sku = ?`,
-        [remainingQty, invoiceId, item.sku]
+        [remainingQty, invoiceId, item.sku],
       );
 
       totalRefund += originalPrice * item.qty;
     }
 
     const returnedItemNames = itemsToReturn
-      .map(item => `${item.name} (x${item.qty})`)
-      .join(', ');
+      .map((item) => `${item.name} (x${item.qty})`)
+      .join(", ");
 
-    await conn.query(`
+    await conn.query(
+      `
       UPDATE invoices
       SET final_total = final_total - ?,
           note = CONCAT(IFNULL(note, ''), ' | Đã nhận trả: ', ?)
       WHERE id = ?
-    `, [totalRefund, returnedItemNames, invoiceId]);
+    `,
+      [totalRefund, returnedItemNames, invoiceId],
+    );
 
     await conn.commit();
     res.json({
       success: true,
-      message: `Trả hàng thành công! Cần hoàn lại cho khách: ${totalRefund.toLocaleString('vi-VN')} đ`
+      message: `Trả hàng thành công! Cần hoàn lại cho khách: ${totalRefund.toLocaleString("vi-VN")} đ`,
     });
   } catch (err) {
     await conn.rollback();

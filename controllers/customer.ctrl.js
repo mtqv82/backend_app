@@ -8,14 +8,13 @@ exports.getCustomers = async (req, res) => {
         COUNT(i.id) AS order_count,
         COALESCE(SUM(i.final_total), 0) AS total_spent
       FROM customers c
-      LEFT JOIN invoices i
-        ON i.customer_id = c.id
-        OR (i.customer_id IS NULL AND c.phone <> '' AND i.customer_phone = c.phone)
+      LEFT JOIN invoices i ON i.customer_id = c.id
       GROUP BY c.id
       ORDER BY c.id DESC
     `);
     res.json(rows);
   } catch (err) {
+    console.error("LỖI LẤY DANH SÁCH KHÁCH HÀNG:", err.message);
     res.status(500).json({ error: err.message });
   }
 };
