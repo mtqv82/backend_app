@@ -14,15 +14,27 @@ exports.getWarranties = async (req, res) => {
 exports.addWarranty = async (req, res) => {
   try {
     const { customer_name, customer_phone, product_name, serial_number, issue_description, note } = req.body;
-    const ticket_code = "BH" + String(Date.now()).slice(-6); // Tự sinh mã BH
+
+    // 1. Sinh mã theo định dạng: BH + DDMMYY + Random 4 số (VD: BH301126-4591)
+    const now = new Date();
+    const dd = String(now.getDate()).padStart(2, '0');
+    const mm = String(now.getMonth() + 1).padStart(2, '0');
+    const yy = String(now.getFullYear()).slice(-2);
+
+    const random = Math.floor(1000 + Math.random() * 9000);
+    const ticket_code = `BH${dd}${mm}${yy}-${random}`;
 
     const [result] = await db.query(
       `INSERT INTO warranties (ticket_code, customer_name, customer_phone, product_name, serial_number, issue_description, note) 
        VALUES (?, ?, ?, ?, ?, ?, ?)`,
       [ticket_code, customer_name, customer_phone, product_name, serial_number, issue_description, note]
     );
+
     res.json({ id: result.insertId, ticket_code, message: "Tạo phiếu bảo hành thành công" });
   } catch (err) {
+    if (err.code === 'ER_DUP_ENTRY') {
+      return res.status(400).json({ error: "Mã phiếu vừa tạo bị trùng, vui lòng thử lại!" });
+    }
     res.status(500).json({ error: err.message });
   }
 };
@@ -55,6 +67,43 @@ exports.deleteWarranty = async (req, res) => {
   try {
     await db.query("DELETE FROM warranties WHERE id = ?", [req.params.id]);
     res.json({ message: "Đã xóa phiếu bảo hành" });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+};
+
+exports.uploadImage = async (req, res) => {
+  if (!req.file) return res.status(400).json({ error: "Không tìm thấy file ảnh!" });
+
+  const ticketCode = req.body.ticket_code;
+  const fileName = req.file.filename;
+
+  try {
+    const [results] = await db.query("SELECT image_urls FROM warranties WHERE ticket_code = ?", [ticketCode]);
+
+    let currentImages = [];
+    if (results.length > 0 && results[0].image_urls) {
+      currentImages = typeof results[0].image_urls === 'string'
+        ? JSON.parse(results[0].image_urls)
+        : results[0].image_urls;
+    }
+
+    currentImages.push(fileName);
+    const newImagesJson = JSON.stringify(currentImages);
+
+    await db.query("UPDATE warranties SET image_urls = ? WHERE ticket_code = ?", [newImagesJson, ticketCode]);
+
+    const port = db.getConfig().server.api_port || 3456;
+    const io = req.app.get("io");
+
+    if (io) {
+      io.emit("new-warranty-image", {
+        ticket_code: ticketCode,
+        image_url: `http://localhost:${port}/uploads/warranties/${fileName}`
+      });
+    }
+
+    res.json({ success: true, fileName });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
