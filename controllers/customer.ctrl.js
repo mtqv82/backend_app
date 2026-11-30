@@ -20,30 +20,65 @@ exports.getCustomers = async (req, res) => {
 };
 
 exports.updateCustomerField = async (req, res) => {
+  const connection = await db.getConnection();
+
   try {
+    const { id } = req.params; // Lấy ID của khách hàng
     const { field, value } = req.body;
-    const allowedFields = ["name", "phone", "type", "address", "note"];
 
+    // 1. Chặn bảo mật: Chỉ cho phép cập nhật đúng các cột này
+    const allowedFields = ["name", "phone", "address", "type", "note"];
     if (!allowedFields.includes(field)) {
-      return res.status(400).json({ error: "Cột không hợp lệ!" });
+      return res.status(400).json({ error: "Trường dữ liệu không được phép chỉnh sửa!" });
     }
 
-    await db.query(`UPDATE customers SET ${field}=? WHERE id=?`, [
-      value,
-      req.params.id,
-    ]);
-    res.json({ message: "Cập nhật thành công" });
-  } catch (err) {
-    console.error("LỖI SỬA KHÁCH HÀNG:", err.message);
-    if (err.code === "ER_DUP_ENTRY" && err.message.includes("phone")) {
-      return res
-        .status(400)
-        .json({ error: "Lỗi: Số điện thoại này đã tồn tại trong hệ thống!" });
+    await connection.beginTransaction();
+
+    // 2. Xử lý đặc biệt cho Số điện thoại (chống lỗi Duplicate NULL/rỗng như lúc thanh toán)
+    let finalValue = value;
+    if (field === "phone" && value.trim() === "") {
+      finalValue = null;
     }
+
+    // 3. Cập nhật thông tin trong bảng Danh bạ Khách hàng (customers)
+    await connection.query(
+      `UPDATE customers SET ${field} = ? WHERE id = ?`,
+      [finalValue, id]
+    );
+
+    // 4. ĐỒNG BỘ SANG BẢNG HÓA ĐƠN (invoices)
+    // Bản đồ ánh xạ: Tên cột ở bảng customers -> Tên cột tương ứng ở bảng invoices
+    const syncFields = {
+      "name": "customer_name",
+      "phone": "customer_phone",
+      "address": "customer_address"
+    };
+
+    if (syncFields[field]) {
+      const invoiceColumnName = syncFields[field];
+
+      await connection.query(
+        `UPDATE invoices SET ${invoiceColumnName} = ? WHERE customer_id = ?`,
+        [finalValue, id]
+      );
+    }
+
+    await connection.commit();
+    res.json({ success: true, message: "Cập nhật và đồng bộ lịch sử thành công!" });
+
+  } catch (err) {
+    await connection.rollback();
+    console.error("LỖI CẬP NHẬT KHÁCH HÀNG:", err.message);
+
+    if (err.code === 'ER_DUP_ENTRY') {
+      return res.status(400).json({ error: "Số điện thoại này đã được sử dụng cho một khách hàng khác!" });
+    }
+
     res.status(500).json({ error: err.message });
+  } finally {
+    connection.release();
   }
 };
-
 exports.deleteCustomer = async (req, res) => {
   try {
     await db.query("DELETE FROM customers WHERE id=?", [req.params.id]);

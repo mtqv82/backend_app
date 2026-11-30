@@ -88,10 +88,15 @@ exports.getInvoiceDetailById = async (req, res) => {
 
 exports.getCustomerHistory = async (req, res) => {
   try {
-    const { phone } = req.query;
-    if (!phone || phone.trim() === "" || phone === "null") return res.json([]);
+    // 1. Nhận thêm tham số customerId từ giao diện
+    const { customerId, phone } = req.query;
 
-    const sql = `
+    // Nếu không có cả ID và không có cả SĐT hợp lệ -> Trả về rỗng luôn
+    if (!customerId && (!phone || phone.trim() === "" || phone === "null")) {
+      return res.json([]);
+    }
+
+    let sql = `
       SELECT 
         i.id, 
         i.final_total, 
@@ -105,10 +110,22 @@ exports.getCustomerHistory = async (req, res) => {
         d.serials
       FROM invoices i 
       LEFT JOIN invoice_details d ON i.id = d.invoice_id
-      WHERE i.customer_phone = ? 
-      ORDER BY i.created_at DESC
+      WHERE 
     `;
-    const [rows] = await db.query(sql, [phone]);
+
+    const params = [];
+
+    if (customerId && customerId !== "null") {
+      sql += ` i.customer_id = ? `;
+      params.push(customerId);
+    } else {
+      sql += ` i.customer_phone = ? `;
+      params.push(phone);
+    }
+
+    sql += ` ORDER BY i.created_at DESC`;
+
+    const [rows] = await db.query(sql, params);
 
     const invoiceMap = {};
     const formattedRows = [];
@@ -255,5 +272,151 @@ exports.returnInvoiceItems = async (req, res) => {
     res.status(500).json({ error: err.message, success: false });
   } finally {
     conn.release();
+  }
+};
+exports.updateInvoiceField = async (req, res) => {
+  const connection = await db.getConnection();
+
+  try {
+    const { id } = req.params; // id có thể là invoice_id hoặc detail_id tùy vào cột đang sửa
+    const { field, value } = req.body;
+
+    if (!id || !field) {
+      return res.status(400).json({ error: "Thiếu dữ liệu cập nhật!" });
+    }
+
+    // 1. Danh sách các trường được phép sửa (Chống Hacker)
+    const allowedInvoiceFields = [
+      "customer_name",
+      "customer_phone",
+      "customer_address",
+      "invoice_note",
+      "discount"
+    ];
+
+    const allowedDetailFields = [
+      "category",
+      "product_name",
+      "qty",
+      "price",
+      "cost_price",
+      "warranty"
+    ];
+
+    await connection.beginTransaction();
+
+    // 2. NHÁNH 1: SỬA THÔNG TIN CHUNG CỦA HÓA ĐƠN
+    if (allowedInvoiceFields.includes(field)) {
+
+      let finalValue = value;
+
+      // Khử lỗi Duplicate: Nếu xóa trắng SĐT thì biến thành NULL
+      if (field === "customer_phone" && (!value || value.trim() === "")) {
+        finalValue = null;
+      }
+
+      // A. Cập nhật hóa đơn hiện tại
+      await connection.query(
+        `UPDATE invoices SET ${field} = ? WHERE id = ?`,
+        [finalValue, id]
+      );
+
+      // B. Đồng bộ ngược lại Danh bạ và các Hóa đơn khác
+      if (["customer_name", "customer_phone", "customer_address"].includes(field)) {
+
+        const [inv] = await connection.query(`SELECT customer_id FROM invoices WHERE id = ?`, [id]);
+
+        if (inv.length > 0 && inv[0].customer_id) {
+          const customerId = inv[0].customer_id;
+
+          // Ánh xạ tên cột: invoices -> customers
+          const customerFieldMap = {
+            "customer_name": "name",
+            "customer_phone": "phone",
+            "customer_address": "address"
+          };
+          const targetField = customerFieldMap[field];
+
+          // Sửa vào Danh bạ (Bảng customers)
+          await connection.query(
+            `UPDATE customers SET ${targetField} = ? WHERE id = ?`,
+            [finalValue, customerId]
+          );
+
+          // Sửa tất cả các hóa đơn cũ/khác của người này cho đồng nhất
+          await connection.query(
+            `UPDATE invoices SET ${field} = ? WHERE customer_id = ?`,
+            [finalValue, customerId]
+          );
+        }
+      }
+
+      // 3. NHÁNH 2: SỬA CHI TIẾT MÓN HÀNG
+    } else if (allowedDetailFields.includes(field)) {
+
+      let parsedValue = value;
+
+      // Nếu là trường số liệu thì lọc bỏ chữ/dấu phẩy (vd: "150,000 đ" -> 150000)
+      if (["qty", "price", "cost_price"].includes(field)) {
+        parsedValue = Number(String(value).replace(/[^0-9.-]+/g, "")) || 0;
+      }
+
+      await connection.query(
+        `UPDATE invoice_details SET ${field} = ? WHERE id = ?`,
+        [parsedValue, id]
+      );
+
+    } else {
+      throw new Error("Trường dữ liệu không hợp lệ hoặc không được phép sửa!");
+    }
+
+    // 4. TỰ ĐỘNG TÍNH LẠI TỔNG TIỀN (Nếu đụng đến Số lượng, Giá bán, Chiết khấu)
+    if (["qty", "price", "discount"].includes(field)) {
+
+      let currentInvoiceId = id;
+
+      // Nếu sửa ở bảng details thì phải tìm ngược ra invoice_id
+      if (allowedDetailFields.includes(field)) {
+        const [dt] = await connection.query(`SELECT invoice_id FROM invoice_details WHERE id = ?`, [id]);
+        if (dt.length > 0) currentInvoiceId = dt[0].invoice_id;
+      }
+
+      // Cộng dồn toàn bộ tiền hàng mới
+      const [totals] = await connection.query(
+        `SELECT SUM(qty * price) as new_sub_total FROM invoice_details WHERE invoice_id = ?`,
+        [currentInvoiceId]
+      );
+
+      const newSubTotal = totals[0].new_sub_total || 0;
+
+      // Lấy chiết khấu hiện tại
+      const [invInfo] = await connection.query(`SELECT discount FROM invoices WHERE id = ?`, [currentInvoiceId]);
+      const currentDiscount = invInfo[0].discount || 0;
+
+      // Tính tổng cuối cùng (không cho phép âm)
+      const newFinalTotal = Math.max(newSubTotal - currentDiscount, 0);
+
+      // Cập nhật lại vào hóa đơn
+      await connection.query(
+        `UPDATE invoices SET sub_total = ?, final_total = ? WHERE id = ?`,
+        [newSubTotal, newFinalTotal, currentInvoiceId]
+      );
+    }
+
+    await connection.commit();
+    res.json({ success: true, message: "Cập nhật thành công!" });
+
+  } catch (err) {
+    await connection.rollback();
+    console.error("LỖI CẬP NHẬT HÓA ĐƠN:", err.message);
+
+    // Bắt lỗi nếu sửa SĐT thành một SĐT đã có của khách khác
+    if (err.code === 'ER_DUP_ENTRY') {
+      return res.status(400).json({ error: "Số điện thoại này đã được sử dụng cho một khách hàng khác!" });
+    }
+
+    res.status(500).json({ error: err.message });
+  } finally {
+    connection.release();
   }
 };

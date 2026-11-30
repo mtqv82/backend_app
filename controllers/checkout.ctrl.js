@@ -44,16 +44,39 @@ exports.processCheckout = async (req, res) => {
         `UPDATE customers SET name = ?, address = ? WHERE id = ?`,
         [cusName, cusAddress, customerId],
       );
+
     } else {
       // Không nhập SĐT (Khách lẻ) HOẶC SĐT mới tinh -> BẮT BUỘC TẠO DÒNG MỚI
-      const code =
-        "KH" + String(Date.now()).slice(-6) + Math.floor(Math.random() * 10);
+      const code = "KH" + String(Date.now()).slice(-6) + Math.floor(Math.random() * 10);
+
+      // CHỐNG LỖI DUPLICATE: Nếu cusPhone rỗng, ép nó thành NULL thay vì chuỗi rỗng ""
+      const phoneToSave = cusPhone === "" ? null : cusPhone;
+
       const [cusRes] = await connection.query(
         `INSERT INTO customers (customer_code, name, phone, address, customer_type)
          VALUES (?, ?, ?, ?, 'Khách lẻ')`,
-        [code, cusName, cusPhone, cusAddress],
+        [code, cusName, phoneToSave, cusAddress],
       );
+
       customerId = cusRes.insertId;
+
+      // ... (các đoạn code phía dưới giữ nguyên)
+
+      // CƠ CHẾ DỰ PHÒNG: Nếu bảng không có AUTO_INCREMENT hoặc thư viện DB không trả về insertId
+      if (!customerId) {
+        const [checkId] = await connection.query(
+          `SELECT id FROM customers WHERE customer_code = ? LIMIT 1`,
+          [code]
+        );
+        if (checkId && checkId.length > 0) {
+          customerId = checkId[0].id;
+        }
+      }
+    }
+
+    // Chặn đứng luồng chạy và báo lỗi rõ ràng nếu DB vẫn không cấp được ID
+    if (!customerId) {
+      throw new Error("Hệ thống không thể khởi tạo ID Khách hàng, vui lòng kiểm tra lại cấu trúc bảng customers!");
     }
 
     const [invResult] = await connection.query(
@@ -145,7 +168,7 @@ exports.processCheckout = async (req, res) => {
   } catch (err) {
     try {
       await connection.rollback();
-    } catch (_) {}
+    } catch (_) { }
     console.error(err.message);
     res.status(500).json({ error: err.message });
   } finally {
