@@ -1,24 +1,30 @@
 const db = require("../config/db");
 
-// Lấy danh sách phiếu bảo hành
 exports.getWarranties = async (req, res) => {
   try {
-    const [rows] = await db.query("SELECT * FROM warranties ORDER BY receive_date DESC");
+    const [rows] = await db.query(
+      "SELECT * FROM warranties ORDER BY receive_date DESC",
+    );
     res.json(rows);
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
 };
 
-// Tạo phiếu bảo hành mới
 exports.addWarranty = async (req, res) => {
   try {
-    const { customer_name, customer_phone, product_name, serial_number, issue_description, note } = req.body;
+    const {
+      customer_name,
+      customer_phone,
+      product_name,
+      serial_number,
+      issue_description,
+      note,
+    } = req.body;
 
-    // 1. Sinh mã theo định dạng: BH + DDMMYY + Random 4 số (VD: BH301126-4591)
     const now = new Date();
-    const dd = String(now.getDate()).padStart(2, '0');
-    const mm = String(now.getMonth() + 1).padStart(2, '0');
+    const dd = String(now.getDate()).padStart(2, "0");
+    const mm = String(now.getMonth() + 1).padStart(2, "0");
     const yy = String(now.getFullYear()).slice(-2);
 
     const random = Math.floor(1000 + Math.random() * 9000);
@@ -27,19 +33,40 @@ exports.addWarranty = async (req, res) => {
     const [result] = await db.query(
       `INSERT INTO warranties (ticket_code, customer_name, customer_phone, product_name, serial_number, issue_description, note) 
        VALUES (?, ?, ?, ?, ?, ?, ?)`,
-      [ticket_code, customer_name, customer_phone, product_name, serial_number, issue_description, note]
+      [
+        ticket_code,
+        customer_name,
+        customer_phone,
+        product_name,
+        serial_number,
+        issue_description,
+        note,
+      ],
     );
 
-    res.json({ id: result.insertId, ticket_code, message: "Tạo phiếu bảo hành thành công" });
+    const [newRows] = await db.query("SELECT * FROM warranties WHERE id = ?", [
+      result.insertId,
+    ]);
+    const io = req.app.get("io");
+    if (io && newRows.length > 0) {
+      io.emit("update-warranty-info", newRows[0]);
+    }
+
+    res.json({
+      id: result.insertId,
+      ticket_code,
+      message: "Tạo phiếu bảo hành thành công",
+    });
   } catch (err) {
-    if (err.code === 'ER_DUP_ENTRY') {
-      return res.status(400).json({ error: "Mã phiếu vừa tạo bị trùng, vui lòng thử lại!" });
+    if (err.code === "ER_DUP_ENTRY") {
+      return res
+        .status(400)
+        .json({ error: "Mã phiếu vừa tạo bị trùng, vui lòng thử lại!" });
     }
     res.status(500).json({ error: err.message });
   }
 };
 
-// Cập nhật trạng thái phiếu bảo hành
 exports.updateWarrantyStatus = async (req, res) => {
   try {
     const { status } = req.body;
@@ -47,8 +74,7 @@ exports.updateWarrantyStatus = async (req, res) => {
     let query = `UPDATE warranties SET status = ?`;
     const params = [status];
 
-    // Nếu trạng thái là 'Đã trả khách', cập nhật luôn ngày trả
-    if (status === 'Đã trả khách') {
+    if (status === "Đã trả khách") {
       query += `, return_date = NOW()`;
     }
 
@@ -56,13 +82,22 @@ exports.updateWarrantyStatus = async (req, res) => {
     params.push(id);
 
     await db.query(query, params);
+
+    const [updatedRows] = await db.query(
+      "SELECT * FROM warranties WHERE id = ?",
+      [id],
+    );
+    const io = req.app.get("io");
+    if (io && updatedRows.length > 0) {
+      io.emit("update-warranty-info", updatedRows[0]);
+    }
+
     res.json({ message: "Cập nhật trạng thái thành công" });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
 };
 
-// Xóa phiếu bảo hành
 exports.deleteWarranty = async (req, res) => {
   try {
     await db.query("DELETE FROM warranties WHERE id = ?", [req.params.id]);
@@ -73,25 +108,33 @@ exports.deleteWarranty = async (req, res) => {
 };
 
 exports.uploadImage = async (req, res) => {
-  if (!req.file) return res.status(400).json({ error: "Không tìm thấy file ảnh!" });
+  if (!req.file)
+    return res.status(400).json({ error: "Không tìm thấy file ảnh!" });
 
   const ticketCode = req.body.ticket_code;
   const fileName = req.file.filename;
 
   try {
-    const [results] = await db.query("SELECT image_urls FROM warranties WHERE ticket_code = ?", [ticketCode]);
+    const [results] = await db.query(
+      "SELECT image_urls FROM warranties WHERE ticket_code = ?",
+      [ticketCode],
+    );
 
     let currentImages = [];
     if (results.length > 0 && results[0].image_urls) {
-      currentImages = typeof results[0].image_urls === 'string'
-        ? JSON.parse(results[0].image_urls)
-        : results[0].image_urls;
+      currentImages =
+        typeof results[0].image_urls === "string"
+          ? JSON.parse(results[0].image_urls)
+          : results[0].image_urls;
     }
 
     currentImages.push(fileName);
     const newImagesJson = JSON.stringify(currentImages);
 
-    await db.query("UPDATE warranties SET image_urls = ? WHERE ticket_code = ?", [newImagesJson, ticketCode]);
+    await db.query(
+      "UPDATE warranties SET image_urls = ? WHERE ticket_code = ?",
+      [newImagesJson, ticketCode],
+    );
 
     const port = db.getConfig().server.api_port || 3456;
     const io = req.app.get("io");
@@ -99,7 +142,7 @@ exports.uploadImage = async (req, res) => {
     if (io) {
       io.emit("new-warranty-image", {
         ticket_code: ticketCode,
-        image_url: `http://localhost:${port}/uploads/warranties/${fileName}`
+        image_url: `http://localhost:${port}/uploads/warranties/${fileName}`,
       });
     }
 
@@ -126,17 +169,12 @@ exports.getWarrantyById = async (req, res) => {
 exports.updateWarranty = async (req, res) => {
   try {
     const id = req.params.id;
-    const {
-      product_name,
-      serial_number,
-      issue_description,
-      note,
-      status,
-    } = req.body;
+    const { product_name, serial_number, issue_description, note, status } =
+      req.body;
 
     const [existingRows] = await db.query(
       "SELECT * FROM warranties WHERE id = ?",
-      [id]
+      [id],
     );
     if (existingRows.length === 0) {
       return res.status(404).json({ error: "Không tìm thấy phiếu bảo hành" });
@@ -171,7 +209,7 @@ exports.updateWarranty = async (req, res) => {
 
     const [updatedRows] = await db.query(
       "SELECT * FROM warranties WHERE id = ?",
-      [id]
+      [id],
     );
     const updatedTicket = updatedRows[0] || {
       ...current,
@@ -185,7 +223,7 @@ exports.updateWarranty = async (req, res) => {
 
     const io = req.app.get("io");
     if (io) {
-      io.emit("warranty-updated", updatedTicket);
+      io.emit("update-warranty-info", updatedTicket);
     }
 
     res.json({
