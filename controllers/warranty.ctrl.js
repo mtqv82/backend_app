@@ -108,3 +108,91 @@ exports.uploadImage = async (req, res) => {
     res.status(500).json({ error: err.message });
   }
 };
+
+exports.getWarrantyById = async (req, res) => {
+  try {
+    const [rows] = await db.query("SELECT * FROM warranties WHERE id = ?", [
+      req.params.id,
+    ]);
+    if (rows.length === 0) {
+      return res.status(404).json({ error: "Không tìm thấy phiếu bảo hành" });
+    }
+    res.json(rows[0]);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+};
+
+exports.updateWarranty = async (req, res) => {
+  try {
+    const id = req.params.id;
+    const {
+      product_name,
+      serial_number,
+      issue_description,
+      note,
+      status,
+    } = req.body;
+
+    const [existingRows] = await db.query(
+      "SELECT * FROM warranties WHERE id = ?",
+      [id]
+    );
+    if (existingRows.length === 0) {
+      return res.status(404).json({ error: "Không tìm thấy phiếu bảo hành" });
+    }
+    const current = existingRows[0];
+
+    const nextProduct =
+      product_name !== undefined ? product_name : current.product_name;
+    const nextSerial =
+      serial_number !== undefined ? serial_number : current.serial_number;
+    const nextIssue =
+      issue_description !== undefined
+        ? issue_description
+        : current.issue_description;
+    const nextNote = note !== undefined ? note : current.note;
+    const nextStatus = status !== undefined ? status : current.status;
+
+    let query = `
+      UPDATE warranties
+      SET product_name = ?, serial_number = ?, issue_description = ?, note = ?, status = ?
+    `;
+    const params = [nextProduct, nextSerial, nextIssue, nextNote, nextStatus];
+
+    if (nextStatus === "Đã trả khách" && !current.return_date) {
+      query += `, return_date = NOW()`;
+    }
+
+    query += ` WHERE id = ?`;
+    params.push(id);
+
+    await db.query(query, params);
+
+    const [updatedRows] = await db.query(
+      "SELECT * FROM warranties WHERE id = ?",
+      [id]
+    );
+    const updatedTicket = updatedRows[0] || {
+      ...current,
+      id: Number(id),
+      product_name: nextProduct,
+      serial_number: nextSerial,
+      issue_description: nextIssue,
+      note: nextNote,
+      status: nextStatus,
+    };
+
+    const io = req.app.get("io");
+    if (io) {
+      io.emit("warranty-updated", updatedTicket);
+    }
+
+    res.json({
+      message: "Cập nhật thông tin phiếu thành công",
+      data: updatedTicket,
+    });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+};
