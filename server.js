@@ -79,3 +79,6 @@ const port = db.getConfig().server.api_port || 3456;
 server.listen(port, "0.0.0.0", () => {
   console.log(`[QuocVuongPC] LAN API Server & Socket.io đang chạy tại http://0.0.0.0:${port}`);
 });
+
+
+// loG
