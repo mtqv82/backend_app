@@ -32,8 +32,6 @@ const storage = multer.diskStorage({
       // Số thứ tự mới = Số lượng file cũ + 1
       imageIndex = ticketFiles.length + 1;
     }
-
-    // 3. Ghép tên file hoàn chỉnh (VD: 301126_1745_BH105_1.jpg)
     const finalFileName = `${timeString}_${ticketCode}_${imageIndex}${ext}`;
     
     cb(null, finalFileName);
