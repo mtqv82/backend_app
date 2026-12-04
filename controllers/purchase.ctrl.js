@@ -1,6 +1,7 @@
 const db = require("../config/db");
 const { logMovement } = require("../services/stock");
 const { detectBrandFromDb } = require("../services/brand");
+const { defaultWarranty } = require("../services/warranty-default");
 
 const toInt = (v) => Math.round(Number(String(v ?? "").replace(/[^0-9.-]/g, "")) || 0);
 
@@ -187,7 +188,7 @@ exports.createPurchase = async (req, res) => {
            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           [
             sku, name, category, brand, condition, qty, cost, toInt(it.dealer_price), toInt(it.retail_price),
-            String(it.warranty || "").trim() || null,
+            String(it.warranty || "").trim() || defaultWarranty(condition) || null,
             String(it.note || "").trim() || (type === "BUYBACK" ? `Thu mua ${code}` : null),
           ],
         );

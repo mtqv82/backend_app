@@ -1,6 +1,7 @@
 const db = require("../config/db");
 const { logMovement } = require("../services/stock");
 const { detectBrandFromDb } = require("../services/brand");
+const { defaultWarranty } = require("../services/warranty-default");
 
 // Lấy danh sách sản phẩm
 exports.getProducts = async (req, res) => {
@@ -70,7 +71,7 @@ exports.addProduct = async (req, res) => {
         costPrice ? costPrice.toString().replace(/\D/g, "") : 0,
         dealerPrice ? dealerPrice.toString().replace(/\D/g, "") : 0,
         retailPrice ? retailPrice.toString().replace(/\D/g, "") : 0,
-        warranty,
+        String(warranty || "").trim() || defaultWarranty(condition || "Mới 100%"),
         note || "",
       ],
     );
