@@ -4,6 +4,13 @@ const http = require("http");
 const { Server } = require("socket.io");
 const path = require("path");
 const db = require("./config/db");
+const {
+  mobileLogin,
+  requireApiAuth,
+  authInfo,
+  socketAuth,
+  isLoopback,
+} = require("./middlewares/auth");
 
 const productRoutes = require("./routes/product.routes");
 const categoryRoutes = require("./routes/category.routes");
@@ -27,9 +34,6 @@ app.use(express.json());
 // Trang quản lý (index.html) chỉ mở được ngay trên máy chủ (127.0.0.1).
 // Các máy khác trong LAN/WiFi chỉ vào được trang mobile ("/").
 // Phải đặt TRƯỚC express.static, nếu không static sẽ trả file trước khi kịp chặn.
-const isLoopback = (ip = "") =>
-  ip === "127.0.0.1" || ip === "::1" || ip === "::ffff:127.0.0.1";
-
 app.use((req, res, next) => {
   const p = req.path.toLowerCase();
   if ((p === "/index.html" || p === "/index.htm") && !isLoopback(req.socket.remoteAddress)) {
@@ -49,6 +53,12 @@ app.get("/", (req, res) => {
 });
 
 app.use("/uploads", express.static(path.join(__dirname, "../uploads")));
+
+// ---- Xác thực: mọi /api phía dưới đều cần mã (trừ khi gọi từ chính máy chủ) ----
+app.post("/api/auth/mobile-login", mobileLogin);
+app.get("/api/auth/info", authInfo);
+app.use("/api", requireApiAuth);
+io.use(socketAuth);
 
 app.get("/api/status", async (req, res) => {
   try {
