@@ -7,7 +7,8 @@ exports.getCustomers = async (req, res) => {
         c.*,
         COUNT(i.id) AS order_count,
         COALESCE(SUM(i.final_total), 0) AS total_spent,
-        COALESCE(SUM(i.debt_amount), 0) AS total_debt
+        COALESCE(SUM(i.debt_amount), 0) AS total_debt,
+        MAX(i.created_at) AS last_order_at
       FROM customers c
       LEFT JOIN invoices i ON i.customer_id = c.id
       GROUP BY c.id
