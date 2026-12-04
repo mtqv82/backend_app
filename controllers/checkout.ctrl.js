@@ -38,6 +38,10 @@ exports.processCheckout = async (req, res) => {
       debtAmount = Math.max(0, finalTotal - paid);
     }
 
+    if (debtAmount > 0 && !rawName && !cusPhone) {
+      return res.status(400).json({ error: "Bán ghi nợ cần nhập tên hoặc số điện thoại khách để theo dõi công nợ." });
+    }
+
     await connection.beginTransaction();
 
     let customerId = null;
@@ -68,7 +72,8 @@ exports.processCheckout = async (req, res) => {
         );
         customerId = cusRes.insertId;
       }
-    } else if (cusType !== "Khách lẻ" && rawName) {
+    } else if (rawName && (cusType !== "Khách lẻ" || isDebt)) {
+      // Khách thợ, hoặc khách ghi nợ: cần hồ sơ riêng để theo dõi nợ (không gộp vào "Khách lẻ")
       const code =
         "KH" + String(Date.now()).slice(-6) + Math.floor(Math.random() * 10);
       const [cusRes] = await connection.query(
@@ -101,9 +106,9 @@ exports.processCheckout = async (req, res) => {
       `INSERT INTO invoices (
         customer_id, customer_name, customer_phone, customer_address,
         sub_total, discount, vat_amount, final_total,
-        payment_method, debt_amount, invoice_note, created_at
+        payment_method, paid_amount, debt_amount, invoice_note, created_at
       )
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW())`,
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW())`,
       [
         customerId,
         cusName,
@@ -114,6 +119,7 @@ exports.processCheckout = async (req, res) => {
         vatAmount,
         finalTotal,
         paymentMethod,
+        finalTotal - debtAmount,
         debtAmount,
         note,
       ]
@@ -191,8 +197,19 @@ exports.processCheckout = async (req, res) => {
       });
     }
 
+    const [[debtRow]] = await connection.query(
+      "SELECT COALESCE(SUM(debt_amount),0) d FROM invoices WHERE customer_id = ?",
+      [customerId]
+    );
+    const [[cusRow]] = await connection.query("SELECT customer_code FROM customers WHERE id = ?", [customerId]);
+    const isWalkIn = cusRow?.customer_code === "KH-LE";
+    const totalDebt = isWalkIn ? debtAmount : Number(debtRow.d);
+
     await connection.commit();
     res.json({
+      paidAmount: finalTotal - debtAmount,
+      previousDebt: totalDebt - debtAmount,
+      totalDebt,
       success: true,
       message: "Thanh toán thành công",
       invoiceId,
@@ -205,64 +222,6 @@ exports.processCheckout = async (req, res) => {
       await connection.rollback();
     } catch (_) {}
     console.error(err.message);
-    res.status(500).json({ error: err.message });
-  } finally {
-    connection.release();
-  }
-};
-exports.payDebt = async (req, res) => {
-  const connection = await db.getConnection();
-
-  try {
-    const { invoiceId, amountPaid, paymentMethod = "Tiền mặt", note = "" } = req.body || {};
-
-    if (!invoiceId || !amountPaid || Number(amountPaid) <= 0) {
-      return res.status(400).json({ error: "Dữ liệu thu nợ không hợp lệ." });
-    }
-
-    await connection.beginTransaction();
-
-    // 1. Lấy số nợ hiện tại của hóa đơn
-    const [invoices] = await connection.query(
-      `SELECT customer_id, debt_amount FROM invoices WHERE id = ? FOR UPDATE`,
-      [invoiceId]
-    );
-
-    if (invoices.length === 0) {
-      throw new Error("Không tìm thấy hóa đơn.");
-    }
-
-    const invoice = invoices[0];
-    const currentDebt = Number(invoice.debt_amount) || 0;
-    const payAmount = Number(amountPaid);
-
-    if (currentDebt <= 0) {
-      throw new Error("Hóa đơn này đã trả hết nợ rồi.");
-    }
-    if (payAmount > currentDebt) {
-      throw new Error(`Số tiền thu (${payAmount}) lớn hơn số nợ còn lại (${currentDebt}).`);
-    }
-
-    // 2. Ghi lịch sử vào bảng debt_payments
-    await connection.query(
-      `INSERT INTO debt_payments (invoice_id, customer_id, amount_paid, payment_method, note)
-       VALUES (?, ?, ?, ?, ?)`,
-      [invoiceId, invoice.customer_id, payAmount, paymentMethod, note]
-    );
-
-    // 3. Trừ số nợ trong bảng invoices
-    await connection.query(
-      `UPDATE invoices SET debt_amount = debt_amount - ? WHERE id = ?`,
-      [payAmount, invoiceId]
-    );
-
-    await connection.commit();
-    res.json({ success: true, message: "Thu nợ thành công!" });
-  } catch (err) {
-    try {
-      await connection.rollback();
-    } catch (_) {}
-    console.error("Lỗi thu nợ:", err.message);
     res.status(500).json({ error: err.message });
   } finally {
     connection.release();

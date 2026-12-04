@@ -6,7 +6,8 @@ exports.getCustomers = async (req, res) => {
       SELECT
         c.*,
         COUNT(i.id) AS order_count,
-        COALESCE(SUM(i.final_total), 0) AS total_spent
+        COALESCE(SUM(i.final_total), 0) AS total_spent,
+        COALESCE(SUM(i.debt_amount), 0) AS total_debt
       FROM customers c
       LEFT JOIN invoices i ON i.customer_id = c.id
       GROUP BY c.id

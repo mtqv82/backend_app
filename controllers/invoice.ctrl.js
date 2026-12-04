@@ -17,6 +17,11 @@ exports.getInvoices = async (req, res) => {
         i.final_total,
         i.invoice_note,
         i.created_at,
+        i.customer_id,
+        i.payment_method,
+        i.paid_amount,
+        i.debt_amount,
+        c.customer_code,
         d.id AS detail_id,
         d.product_sku,
         d.product_name,
@@ -31,6 +36,7 @@ exports.getInvoices = async (req, res) => {
       FROM invoices i
       LEFT JOIN invoice_details d ON i.id = d.invoice_id
       LEFT JOIN products p ON d.product_sku = p.sku
+      LEFT JOIN customers c ON c.id = i.customer_id
       WHERE 1=1
     `;
 
@@ -59,7 +65,7 @@ exports.getInvoices = async (req, res) => {
       params.push(kw, kw, kw, kw, kw, kw);
     }
 
-    sql += `ORDER BY i.created_at DESC, i.id DESC, d.id ASC`;
+    sql += ` ORDER BY i.created_at DESC, i.id DESC, d.id ASC`;
 
     const [rows] = await db.query(sql, params);
     res.json(rows);
@@ -74,7 +80,8 @@ exports.getInvoiceDetailById = async (req, res) => {
     const sql = `
       SELECT 
         i.*, 
-        d.id AS detail_id, d.product_sku, d.product_name, d.qty, d.price, d.cost_price, d.warranty, d.serials, 
+        (SELECT COALESCE(SUM(x.debt_amount),0) FROM invoices x WHERE x.customer_id = i.customer_id) AS customer_total_debt,
+        d.id AS detail_id, d.product_sku, d.product_name, d.qty, d.returned_qty, d.price, d.cost_price, d.warranty, d.serials, 
         p.category 
       FROM invoices i
       LEFT JOIN invoice_details d ON i.id = d.invoice_id
@@ -257,6 +264,16 @@ exports.returnInvoiceItems = async (req, res) => {
       .map((item) => `${item.name} (x${item.qty})`)
       .join(", ");
 
+    // Tiền trả hàng: trừ vào nợ trước, phần còn lại mới hoàn tiền mặt cho khách
+    const [[inv]] = await conn.query("SELECT final_total, paid_amount FROM invoices WHERE id = ? FOR UPDATE", [invoiceId]);
+    const newFinal = Math.max(Number(inv.final_total) - totalRefund, 0);
+    const oldDebt = Math.max(Number(inv.final_total) - Number(inv.paid_amount), 0);
+    const cashBack = Math.max(Number(inv.paid_amount) - newFinal, 0);
+    const newPaid = Number(inv.paid_amount) - cashBack;
+    const newDebt = Math.max(newFinal - newPaid, 0);
+    await conn.query("UPDATE invoices SET paid_amount = ?, debt_amount = ? WHERE id = ?", [newPaid, newDebt, invoiceId]);
+    const debtReduced = oldDebt - newDebt;
+
     await conn.query(
       `
       UPDATE invoices
@@ -270,7 +287,13 @@ exports.returnInvoiceItems = async (req, res) => {
     await conn.commit();
     res.json({
       success: true,
-      message: `Trả hàng thành công! Cần hoàn lại cho khách: ${totalRefund.toLocaleString("vi-VN")} đ`,
+      refund: totalRefund,
+      debt_reduced: debtReduced,
+      cash_back: cashBack,
+      message:
+        `Trả hàng thành công! Giá trị hàng trả: ${totalRefund.toLocaleString("vi-VN")} đ.` +
+        (debtReduced > 0 ? ` Trừ vào nợ: ${debtReduced.toLocaleString("vi-VN")} đ.` : "") +
+        ` Hoàn tiền khách: ${cashBack.toLocaleString("vi-VN")} đ`,
     });
   } catch (err) {
     await conn.rollback();
@@ -432,16 +455,17 @@ exports.updateInvoiceField = async (req, res) => {
       const newSubTotal = totals[0].new_sub_total || 0;
 
       // Lấy chiết khấu hiện tại
-      const [invInfo] = await connection.query(`SELECT discount FROM invoices WHERE id = ?`, [currentInvoiceId]);
-      const currentDiscount = invInfo[0].discount || 0;
+      const [invInfo] = await connection.query(`SELECT discount, vat_amount FROM invoices WHERE id = ?`, [currentInvoiceId]);
+      const currentDiscount = Number(invInfo[0].discount) || 0;
+      const vat = Number(invInfo[0].vat_amount) || 0;
 
       // Tính tổng cuối cùng (không cho phép âm)
-      const newFinalTotal = Math.max(newSubTotal - currentDiscount, 0);
+      const newFinalTotal = Math.max(Number(newSubTotal) - currentDiscount + vat, 0);
 
-      // Cập nhật lại vào hóa đơn
+      // Cập nhật lại vào hóa đơn + tính lại công nợ (nợ = tổng - đã trả)
       await connection.query(
-        `UPDATE invoices SET sub_total = ?, final_total = ? WHERE id = ?`,
-        [newSubTotal, newFinalTotal, currentInvoiceId]
+        `UPDATE invoices SET sub_total = ?, final_total = ?, debt_amount = GREATEST(? - paid_amount, 0) WHERE id = ?`,
+        [newSubTotal, newFinalTotal, newFinalTotal, currentInvoiceId]
       );
     }
 
