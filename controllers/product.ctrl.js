@@ -1,5 +1,6 @@
 const db = require("../config/db");
 const { logMovement } = require("../services/stock");
+const { detectBrandFromDb } = require("../services/brand");
 
 // Lấy danh sách sản phẩm
 exports.getProducts = async (req, res) => {
@@ -29,7 +30,6 @@ exports.addProduct = async (req, res) => {
       sku,
       name,
       category,
-      brand,
       condition,
       sn,
       serial_numbers,
@@ -52,6 +52,9 @@ exports.addProduct = async (req, res) => {
 
     let finalStock = parseInt(req.body.stock) || 0;
     if (snArray.length > 0) finalStock = snArray.length;
+
+    // Bỏ trống hãng -> đoán từ tên (VD "Case đồng bộ Dell H61" -> Dell)
+    const brand = String(req.body.brand || "").trim() || (await detectBrandFromDb(conn, name, category));
 
     // 1. Lưu sản phẩm vào bảng products
     const [result] = await conn.query(
@@ -332,8 +335,8 @@ exports.importExcel = async (req, res) => {
         p.sku = candidate;
       }
       p.condition = normalizeCondition(p.condition);
-      p.brand = (p.brand || "").toString().trim();
       p.category = (p.category || "").toString().trim() || "Khác";
+      p.brand = (p.brand || "").toString().trim() || (await detectBrandFromDb(conn, p.name, p.category));
 
       const [[prev]] = await conn.query("SELECT stock FROM products WHERE sku = ?", [p.sku]);
       await conn.query(

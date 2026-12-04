@@ -1,5 +1,6 @@
 const db = require("../config/db");
 const { logMovement } = require("../services/stock");
+const { detectBrandFromDb } = require("../services/brand");
 
 const toInt = (v) => Math.round(Number(String(v ?? "").replace(/[^0-9.-]/g, "")) || 0);
 
@@ -177,7 +178,7 @@ exports.createPurchase = async (req, res) => {
         name = String(it.name || "").trim();
         if (!name) throw new Error("Có món hàng mới chưa nhập tên.");
         const category = String(it.category || "").trim() || "Khác";
-        const brand = String(it.brand || "").trim();
+        const brand = String(it.brand || "").trim() || (await detectBrandFromDb(conn, name, category));
         condition = normalizeCondition(it.condition, defaultCondition);
         sku = await newSku(conn, category);
         isNew = 1;
