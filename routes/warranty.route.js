@@ -4,6 +4,8 @@ const warrantyCtrl = require("../controllers/warranty.ctrl");
 const upload = require("../middlewares/upload");
 
 router.get("/", warrantyCtrl.getWarranties);
+// Tra cứu hạn bảo hành hàng đã bán (đặt trước "/:id")
+router.get("/lookup", require("../controllers/warranty-lookup.ctrl").lookup);
 router.get("/:id", warrantyCtrl.getWarrantyById);
 router.post("/", warrantyCtrl.addWarranty);
 router.put("/:id", warrantyCtrl.updateWarranty);

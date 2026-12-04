@@ -30,17 +30,22 @@ exports.addWarranty = async (req, res) => {
     const random = Math.floor(1000 + Math.random() * 9000);
     const ticket_code = `BH${dd}${mm}${yy}-${random}`;
 
+    const { receive_date, return_date, status } = req.body;
     const [result] = await db.query(
-      `INSERT INTO warranties (ticket_code, customer_name, customer_phone, product_name, serial_number, issue_description, note) 
-       VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO warranties (ticket_code, customer_name, customer_phone, product_name, serial_number, issue_description, note,
+         receive_date, return_date, status)
+       VALUES (?, ?, ?, ?, ?, ?, ?, COALESCE(?, NOW()), ?, ?)`,
       [
         ticket_code,
         customer_name,
         customer_phone,
-        product_name,
+        product_name || "",
         serial_number,
         issue_description,
         note,
+        receive_date || null,
+        return_date || null,
+        status || "Mới tiếp nhận",
       ],
     );
 
@@ -192,14 +197,21 @@ exports.updateWarranty = async (req, res) => {
     const nextNote = note !== undefined ? note : current.note;
     const nextStatus = status !== undefined ? status : current.status;
 
+    const pick = (k) => (req.body[k] !== undefined ? req.body[k] : current[k]);
     let query = `
       UPDATE warranties
-      SET product_name = ?, serial_number = ?, issue_description = ?, note = ?, status = ?
+      SET product_name = ?, serial_number = ?, issue_description = ?, note = ?, status = ?,
+          customer_name = ?, customer_phone = ?, receive_date = ?, return_date = ?
     `;
-    const params = [nextProduct, nextSerial, nextIssue, nextNote, nextStatus];
+    const params = [
+      nextProduct, nextSerial, nextIssue, nextNote, nextStatus,
+      pick("customer_name"), pick("customer_phone"),
+      req.body.receive_date !== undefined ? req.body.receive_date || current.receive_date : current.receive_date,
+      req.body.return_date !== undefined ? req.body.return_date || null : current.return_date,
+    ];
 
-    if (nextStatus === "Đã trả khách" && !current.return_date) {
-      query += `, return_date = NOW()`;
+    if (nextStatus === "Đã trả khách" && !params[8]) {
+      query = query.replace("return_date = ?", "return_date = COALESCE(?, NOW())");
     }
 
     query += ` WHERE id = ?`;
