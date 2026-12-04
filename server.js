@@ -24,15 +24,25 @@ app.set("io", io);
 app.use(cors());
 app.use(express.json());
 
-app.use(express.static(path.join(__dirname, "../src"), { index: false }));
+// Trang quản lý (index.html) chỉ mở được ngay trên máy chủ (127.0.0.1).
+// Các máy khác trong LAN/WiFi chỉ vào được trang mobile ("/").
+// Phải đặt TRƯỚC express.static, nếu không static sẽ trả file trước khi kịp chặn.
+const isLoopback = (ip = "") =>
+  ip === "127.0.0.1" || ip === "::1" || ip === "::ffff:127.0.0.1";
 
-app.get("/index.html", (req, res) => {
-  res
-    .status(403)
-    .send(
-      "<h2 style='text-align:center; padding:50px; font-family:sans-serif; color:#ef4444;'>Khu vực nội bộ. Bạn không có quyền truy cập!</h2>",
-    );
+app.use((req, res, next) => {
+  const p = req.path.toLowerCase();
+  if ((p === "/index.html" || p === "/index.htm") && !isLoopback(req.socket.remoteAddress)) {
+    return res
+      .status(403)
+      .send(
+        "<h2 style='text-align:center; padding:50px; font-family:sans-serif; color:#ef4444;'>Khu vực nội bộ. Bạn không có quyền truy cập!</h2>",
+      );
+  }
+  next();
 });
+
+app.use(express.static(path.join(__dirname, "../src"), { index: false }));
 
 app.get("/", (req, res) => {
   res.sendFile(path.join(__dirname, "../src/mobile.html"));
@@ -88,8 +98,32 @@ io.on("connection", (socket) => {
 });
 
 const port = db.getConfig().server.api_port || 3456;
-server.listen(port, "0.0.0.0", () => {
-  console.log(
-    `[QuocVuongPC] LAN API Server & Socket.io đang chạy tại http://0.0.0.0:${port}`,
-  );
-});
+let started = false;
+
+// Dùng được cả 2 cách: `node backend/server.js` và Electron (main.js gọi startBackendServer()).
+function startBackendServer() {
+  if (started) return server;
+  started = true;
+
+  server.on("error", (err) => {
+    if (err.code === "EADDRINUSE") {
+      // Đã có server khác chạy trên cổng này (vd. đã bật bằng file .bat) -> dùng chung, không crash.
+      console.warn(
+        `[QuocVuongPC] Cổng ${port} đang được dùng — có thể server đã chạy sẵn. Bỏ qua khởi động lần 2.`,
+      );
+    } else {
+      console.error("[QuocVuongPC] Lỗi server:", err);
+    }
+  });
+
+  server.listen(port, "0.0.0.0", () => {
+    console.log(
+      `[QuocVuongPC] LAN API Server & Socket.io đang chạy tại http://0.0.0.0:${port}`,
+    );
+  });
+  return server;
+}
+
+module.exports = { startBackendServer, app, server, io };
+
+if (require.main === module) startBackendServer();
