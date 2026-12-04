@@ -49,7 +49,13 @@ app.use((req, res, next) => {
   next();
 });
 
-app.use(express.static(path.join(__dirname, "../src"), { index: false }));
+// no-cache: trình duyệt luôn hỏi lại máy chủ (ETag) -> cập nhật giao diện là thấy ngay, không dính file JS/CSS cũ
+app.use(
+  express.static(path.join(__dirname, "../src"), {
+    index: false,
+    setHeaders: (res) => res.setHeader("Cache-Control", "no-cache"),
+  }),
+);
 
 app.get("/", (req, res) => {
   res.sendFile(path.join(__dirname, "../src/mobile.html"));
