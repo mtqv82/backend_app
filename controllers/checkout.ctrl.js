@@ -188,16 +188,22 @@ exports.processCheckout = async (req, res) => {
           .filter(Boolean);
 
         if (serialArray.length > 0) {
-          const [updateSerials] = await connection.query(
-            `UPDATE product_serials
-             SET status = 'SOLD', invoice_id = ?
-             WHERE product_sku = ? AND status = 'IN_STOCK' AND serial_number IN (?)`,
-            [invoiceId, item.sku, serialArray]
+          // Chỉ những mã CÓ trong kho serial mới được xử lý; chữ khác coi là ghi chú (vẫn in trên hóa đơn)
+          const [known] = await connection.query(
+            `SELECT serial_number, status FROM product_serials
+             WHERE product_sku = ? AND serial_number IN (?) FOR UPDATE`,
+            [item.sku, serialArray]
           );
-
-          if (updateSerials.affectedRows !== serialArray.length) {
-            throw new Error(
-              `Một hoặc nhiều Serial của [${item.sku}] không tồn tại hoặc không còn ở trạng thái IN_STOCK.`
+          const sold = known.filter((s) => s.status !== "IN_STOCK").map((s) => s.serial_number);
+          if (sold.length) {
+            throw new Error(`Serial ${sold.join(", ")} của "${item.name}" đã bán rồi (không còn trong kho).`);
+          }
+          if (known.length) {
+            await connection.query(
+              `UPDATE product_serials
+               SET status = 'SOLD', invoice_id = ?
+               WHERE product_sku = ? AND status = 'IN_STOCK' AND serial_number IN (?)`,
+              [invoiceId, item.sku, known.map((s) => s.serial_number)]
             );
           }
         }
