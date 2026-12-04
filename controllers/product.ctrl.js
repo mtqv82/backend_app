@@ -298,7 +298,7 @@ function normalizeCondition(raw) {
 const categoryPrefix = (name) =>
   String(name)
     .normalize("NFD")
-    .replace(/[̀-ͯ]/g, "")
+    .replace(/[\u0300-\u036f]/g, "")
     .replace(/đ/gi, "D")
     .replace(/[^a-z0-9]/gi, "")
     .toUpperCase()
