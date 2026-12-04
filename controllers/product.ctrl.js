@@ -2,13 +2,15 @@ const db = require("../config/db");
 const { logMovement } = require("../services/stock");
 const { detectBrandFromDb } = require("../services/brand");
 const { defaultWarranty } = require("../services/warranty-default");
+const { findOrCreateSupplier } = require("../services/supplier");
 
 // Lấy danh sách sản phẩm
 exports.getProducts = async (req, res) => {
   try {
     const query = `
-      SELECT p.*, GROUP_CONCAT(ps.serial_number SEPARATOR ', ') AS serial_numbers 
+      SELECT p.*, s.name AS supplier_name, GROUP_CONCAT(ps.serial_number SEPARATOR ', ') AS serial_numbers 
       FROM products p 
+      LEFT JOIN suppliers s ON s.id = p.supplier_id
       LEFT JOIN product_serials ps ON p.sku = ps.product_sku AND ps.status = 'IN_STOCK'
       GROUP BY p.id 
       ORDER BY p.id DESC
@@ -56,16 +58,18 @@ exports.addProduct = async (req, res) => {
 
     // Bỏ trống hãng -> đoán từ tên (VD "Case đồng bộ Dell H61" -> Dell)
     const brand = String(req.body.brand || "").trim() || (await detectBrandFromDb(conn, name, category));
+    const supplierId = await findOrCreateSupplier(conn, req.body.supplier);
 
     // 1. Lưu sản phẩm vào bảng products
     const [result] = await conn.query(
-      `INSERT INTO products (sku, name, category, brand, item_condition, stock, cost_price, dealer_price, retail_price, warranty, note) 
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO products (sku, name, category, brand, supplier_id, item_condition, stock, cost_price, dealer_price, retail_price, warranty, note) 
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         sku,
         name,
         category || "",
         brand || "",
+        supplierId,
         condition || "Mới 100%",
         finalStock,
         costPrice ? costPrice.toString().replace(/\D/g, "") : 0,
@@ -206,6 +210,7 @@ exports.updateProductField = async (req, res) => {
       "warranty",
       "note",
       "serial_numbers",
+      "supplier_name",
     ];
 
     if (!allowedFields.includes(field)) {
@@ -254,6 +259,11 @@ exports.updateProductField = async (req, res) => {
           req.params.id,
         ]);
       }
+    }
+    // NHÀ CUNG CẤP: nhập tên, chưa có thì tạo NCC mới, để trống = bỏ NCC
+    else if (field === "supplier_name") {
+      const supplierId = await findOrCreateSupplier(conn, value);
+      await conn.query("UPDATE products SET supplier_id=? WHERE id=?", [supplierId, req.params.id]);
     }
     // NẾU LÀ SỬA CÁC CỘT THÔNG THƯỜNG KHÁC
     else {

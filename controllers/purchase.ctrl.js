@@ -215,6 +215,8 @@ exports.createPurchase = async (req, res) => {
          VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
         [poId, sku, name, condition, qty, cost, serials.join(", ") || null, isNew],
       );
+      // Nhập từ NCC -> ghi NCC (gần nhất) cho sản phẩm
+      if (supplierId) await conn.query("UPDATE products SET supplier_id = ? WHERE sku = ?", [supplierId, sku]);
       await logMovement(conn, { sku, change: qty, type: movementType, refType: "purchase", refId: poId, note: `${code} - ${partnerName}` });
       total += qty * cost;
     }
