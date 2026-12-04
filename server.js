@@ -21,6 +21,8 @@ const invoiceRoutes = require("./routes/invoice.route");
 const warrantyRoutes = require("./routes/warranty.route");
 const settingsRoutes = require("./routes/settings.routes");
 const systemRoutes = require("./routes/system.routes");
+const supplierRoutes = require("./routes/supplier.routes");
+const purchaseRoutes = require("./routes/purchase.routes");
 
 const app = express();
 const server = http.createServer(app);
@@ -100,6 +102,8 @@ app.use("/api/invoices", invoiceRoutes);
 app.use("/api/warranties", warrantyRoutes);
 app.use("/api/settings", settingsRoutes);
 app.use("/api/system", systemRoutes);
+app.use("/api/suppliers", supplierRoutes);
+app.use("/api/purchases", purchaseRoutes);
 io.on("connection", (socket) => {
   console.log(`[Socket] Thiết bị kết nối: ${socket.id}`);
   socket.on("disconnect", () =>

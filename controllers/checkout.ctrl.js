@@ -1,4 +1,5 @@
 const db = require("../config/db");
+const { logMovement } = require("../services/stock");
 
 exports.processCheckout = async (req, res) => {
   const connection = await db.getConnection();
@@ -185,6 +186,9 @@ exports.processCheckout = async (req, res) => {
           serialNote,
         ]
       );
+      await logMovement(connection, {
+        sku: item.sku, change: -qty, type: "SALE", refType: "invoice", refId: invoiceId, note: cusName,
+      });
     }
 
     await connection.commit();

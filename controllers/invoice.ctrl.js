@@ -1,4 +1,5 @@
 const db = require("../config/db");
+const { logMovement } = require("../services/stock");
 
 exports.getInvoices = async (req, res) => {
   try {
@@ -228,6 +229,9 @@ exports.returnInvoiceItems = async (req, res) => {
         item.qty,
         item.sku,
       ]);
+      await logMovement(conn, {
+        sku: item.sku, change: item.qty, type: "RETURN", refType: "invoice", refId: invoiceId, note: "Khách trả hàng",
+      });
 
       if (item.serials && item.serials.length > 0) {
         await conn.query(
@@ -378,7 +382,7 @@ exports.updateInvoiceField = async (req, res) => {
         if (field === "qty") {
           // Bán thêm/bớt -> trừ/cộng lại tồn kho tương ứng
           const [[old]] = await connection.query(
-            `SELECT qty, product_sku FROM invoice_details WHERE id = ?`,
+            `SELECT qty, product_sku, invoice_id FROM invoice_details WHERE id = ?`,
             [id]
           );
           if (old) {
@@ -391,6 +395,10 @@ exports.updateInvoiceField = async (req, res) => {
               if (r.affectedRows === 0 && diff > 0) {
                 throw new Error("Không đủ tồn kho để tăng số lượng!");
               }
+              await logMovement(connection, {
+                sku: old.product_sku, change: -diff, type: "INVOICE_EDIT", refType: "invoice", refId: old.invoice_id,
+                note: `Sửa SL trên hóa đơn ${old.qty} -> ${parsedValue}`,
+              });
             }
           }
         }

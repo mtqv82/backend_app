@@ -1,4 +1,5 @@
 const db = require("../config/db");
+const { logMovement } = require("../services/stock");
 
 // Lấy danh sách sản phẩm
 exports.getProducts = async (req, res) => {
@@ -71,6 +72,8 @@ exports.addProduct = async (req, res) => {
       ],
     );
 
+    await logMovement(conn, { sku, change: finalStock, type: "CREATE", note: "Thêm sản phẩm mới" });
+
     // 2. TỰ ĐỘNG LƯU THƯƠNG HIỆU MỚI (Nếu có nhập Hãng)
     if (brand && brand.trim() !== "") {
       await conn.query("INSERT IGNORE INTO brands (name) VALUES (?)", [
@@ -116,7 +119,11 @@ exports.addProduct = async (req, res) => {
 };
 // Cập nhật sản phẩm
 exports.updateProduct = async (req, res) => {
+  const conn = await db.getConnection();
   try {
+    await conn.beginTransaction();
+    const [[before]] = await conn.query("SELECT sku, stock FROM products WHERE id=? FOR UPDATE", [req.params.id]);
+    if (!before) throw new Error("Không tìm thấy sản phẩm");
     const {
       sku,
       name,
@@ -130,7 +137,7 @@ exports.updateProduct = async (req, res) => {
       warranty,
       note,
     } = req.body;
-    await db.query(
+    await conn.query(
       `UPDATE products 
        SET sku=?, name=?, category=?, brand=?, item_condition=?, stock=?, cost_price=?, dealer_price=?, retail_price=?, warranty=?, note=? 
        WHERE id=?`,
@@ -149,9 +156,19 @@ exports.updateProduct = async (req, res) => {
         req.params.id,
       ],
     );
+    if (sku && sku !== before.sku) {
+      await conn.query("UPDATE stock_movements SET product_sku=? WHERE product_sku=?", [sku, before.sku]);
+    }
+    await logMovement(conn, {
+      sku: sku || before.sku, change: (parseInt(stock) || 0) - Number(before.stock), type: "ADJUST", note: "Sửa tồn kho",
+    });
+    await conn.commit();
     res.json({ message: "Đã cập nhật thông tin sản phẩm" });
   } catch (err) {
+    await conn.rollback();
     res.status(500).json({ error: err.message });
+  } finally {
+    conn.release();
   }
 };
 
@@ -192,6 +209,8 @@ exports.updateProductField = async (req, res) => {
     }
 
     await conn.beginTransaction();
+    const [[before]] = await conn.query("SELECT sku, stock FROM products WHERE id=? FOR UPDATE", [req.params.id]);
+    if (!before) throw new Error("Không tìm thấy sản phẩm");
 
     // NẾU LÀ SỬA SERIAL NUMBERS (S/N)
     if (field === "serial_numbers") {
@@ -202,8 +221,8 @@ exports.updateProductField = async (req, res) => {
       if (prod.length === 0) throw new Error("Không tìm thấy sản phẩm");
       const currentSku = prod[0].sku;
 
-      // 2. Xóa toàn bộ Serial cũ của SKU này
-      await conn.query("DELETE FROM product_serials WHERE product_sku=?", [
+      // 2. Xóa Serial còn trong kho của SKU này (serial đã bán giữ lại để tra bảo hành)
+      await conn.query("DELETE FROM product_serials WHERE product_sku=? AND status='IN_STOCK'", [
         currentSku,
       ]);
 
@@ -246,6 +265,14 @@ exports.updateProductField = async (req, res) => {
         finalValue,
         req.params.id,
       ]);
+    }
+
+    if (field === "stock" || field === "serial_numbers") {
+      const [[after]] = await conn.query("SELECT stock FROM products WHERE id=?", [req.params.id]);
+      await logMovement(conn, {
+        sku: before.sku, change: Number(after.stock) - Number(before.stock), type: "ADJUST",
+        note: field === "stock" ? "Sửa tồn kho" : "Sửa danh sách Serial",
+      });
     }
 
     await conn.commit();
@@ -308,6 +335,7 @@ exports.importExcel = async (req, res) => {
       p.brand = (p.brand || "").toString().trim();
       p.category = (p.category || "").toString().trim() || "Khác";
 
+      const [[prev]] = await conn.query("SELECT stock FROM products WHERE sku = ?", [p.sku]);
       await conn.query(
         `INSERT INTO products (sku, name, category, brand, item_condition, stock, cost_price, dealer_price, retail_price, warranty, note)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -327,6 +355,10 @@ exports.importExcel = async (req, res) => {
           p.note,
         ],
       );
+
+      await logMovement(conn, {
+        sku: p.sku, change: finalStock, type: "IMPORT", note: prev ? "Nhập Excel (cộng thêm)" : "Nhập Excel (sản phẩm mới)",
+      });
 
       // ==========================================
       // TỰ ĐỘNG LƯU THƯƠNG HIỆU MỚI TỪ EXCEL
