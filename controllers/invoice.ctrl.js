@@ -111,9 +111,14 @@ exports.getCustomerHistory = async (req, res) => {
       SELECT 
         i.id, 
         i.final_total, 
-        i.debt_amount, 
+        i.debt_amount,
+        i.paid_amount,
+        i.payment_method,
+        i.discount,
         i.created_at,
         i.invoice_note AS note,
+        d.id AS detail_id,
+        d.warranty,
         d.product_sku,
         d.product_name,
         d.qty,
@@ -148,6 +153,9 @@ exports.getCustomerHistory = async (req, res) => {
           id: row.id,
           final_total: row.final_total,
           debt_amount: row.debt_amount,
+          paid_amount: row.paid_amount,
+          payment_method: row.payment_method,
+          discount: row.discount,
           created_at: row.created_at,
           note: row.note,
           items_list: "",
@@ -159,18 +167,23 @@ exports.getCustomerHistory = async (req, res) => {
       if (row.product_sku) {
         let parsedSerials = [];
         if (typeof row.serials === "string") {
+          // Serial lưu dạng "SN1, SN2" (bản cũ có thể là JSON)
           try {
-            parsedSerials = JSON.parse(row.serials);
+            const j = JSON.parse(row.serials);
+            if (!Array.isArray(j)) throw new Error("not array"); // vd "1234" parse ra số
+            parsedSerials = j;
           } catch (e) {
-            parsedSerials = [];
+            parsedSerials = row.serials.split(/[\n,;]+/).map((x) => x.trim()).filter(Boolean);
           }
         } else if (Array.isArray(row.serials)) {
           parsedSerials = row.serials;
         }
 
         invoiceMap[row.id].raw_items.push({
+          detail_id: row.detail_id,
           sku: row.product_sku,
           name: row.product_name,
+          warranty: row.warranty || "",
           qty: row.qty,
           returned_qty: row.returned_qty || 0,
           price: row.price,
