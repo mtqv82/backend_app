@@ -37,8 +37,8 @@ exports.addWarranty = async (req, res) => {
        VALUES (?, ?, ?, ?, ?, ?, ?, COALESCE(?, NOW()), ?, ?)`,
       [
         ticket_code,
-        customer_name,
-        customer_phone,
+        customer_name || "",
+        customer_phone || "",
         product_name || "",
         serial_number,
         issue_description,
@@ -204,8 +204,8 @@ exports.updateWarranty = async (req, res) => {
           customer_name = ?, customer_phone = ?, receive_date = ?, return_date = ?
     `;
     const params = [
-      nextProduct, nextSerial, nextIssue, nextNote, nextStatus,
-      pick("customer_name"), pick("customer_phone"),
+      nextProduct || "", nextSerial, nextIssue, nextNote, nextStatus,
+      pick("customer_name") || "", pick("customer_phone") || "",
       req.body.receive_date !== undefined ? req.body.receive_date || current.receive_date : current.receive_date,
       req.body.return_date !== undefined ? req.body.return_date || null : current.return_date,
     ];
