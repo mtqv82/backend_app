@@ -258,6 +258,25 @@ exports.updateProductField = async (req, res) => {
     conn.release();
   }
 };
+// Chuẩn hóa tình trạng hàng về đúng 3 giá trị giao diện dùng
+function normalizeCondition(raw) {
+  const s = String(raw || "").trim().toLowerCase();
+  if (!s) return "Mới 100%";
+  if (s.includes("like")) return "Like New 99%";
+  if (s.includes("cũ") || s.includes("2nd") || s.includes("used")) return "Hàng Cũ (2nd)";
+  return "Mới 100%";
+}
+
+// Tiền tố SKU cho danh mục mới: bỏ dấu, viết hoa, tối đa 4 ký tự
+const categoryPrefix = (name) =>
+  String(name)
+    .normalize("NFD")
+    .replace(/[̀-ͯ]/g, "")
+    .replace(/đ/gi, "D")
+    .replace(/[^a-z0-9]/gi, "")
+    .toUpperCase()
+    .slice(0, 4) || "SP";
+
 // Nhập hàng loạt từ Excel
 exports.importExcel = async (req, res) => {
   const conn = await db.getConnection();
@@ -274,7 +293,21 @@ exports.importExcel = async (req, res) => {
         finalStock = p.serial_numbers.length; // Ưu tiên số lượng S/N
       }
 
-      // Lệnh siêu xịn: Nếu chưa có SKU thì THÊM, nếu có rồi thì CẬP NHẬT GỘP TỒN KHO
+      // SKU do app tự sinh mà lỡ trùng -> đổi SKU khác, KHÔNG được đè lên sản phẩm có sẵn.
+      // SKU do người dùng tự ghi trong Excel -> nếu đã có thì cộng gộp tồn kho (cố ý).
+      if (p.autoSku) {
+        let candidate = p.sku;
+        for (let i = 2; ; i++) {
+          const [exists] = await conn.query("SELECT 1 FROM products WHERE sku = ?", [candidate]);
+          if (exists.length === 0) break;
+          candidate = `${p.sku}-${i}`;
+        }
+        p.sku = candidate;
+      }
+      p.condition = normalizeCondition(p.condition);
+      p.brand = (p.brand || "").toString().trim();
+      p.category = (p.category || "").toString().trim() || "Khác";
+
       await conn.query(
         `INSERT INTO products (sku, name, category, brand, item_condition, stock, cost_price, dealer_price, retail_price, warranty, note)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -298,11 +331,14 @@ exports.importExcel = async (req, res) => {
       // ==========================================
       // TỰ ĐỘNG LƯU THƯƠNG HIỆU MỚI TỪ EXCEL
       // ==========================================
-      if (p.brand && p.brand.trim() !== "") {
-        await conn.query("INSERT IGNORE INTO brands (name) VALUES (?)", [
-          p.brand.trim(),
-        ]);
+      if (p.brand) {
+        await conn.query("INSERT IGNORE INTO brands (name) VALUES (?)", [p.brand]);
       }
+      // Danh mục mới trong Excel -> thêm vào bảng danh mục để hiện trên tab lọc
+      await conn.query("INSERT IGNORE INTO categories (name, prefix) VALUES (?, ?)", [
+        p.category,
+        categoryPrefix(p.category),
+      ]);
       // ==========================================
 
       // Thêm các mã S/N (Dùng INSERT IGNORE để bỏ qua nếu mã S/N bị trùng)

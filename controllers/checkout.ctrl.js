@@ -122,7 +122,6 @@ exports.processCheckout = async (req, res) => {
     for (const item of cart) {
       const qty = Number(item.qty) || 0;
       const price = Number(item.price) || 0;
-      const cost = Number(item.cost) || 0;
       const warranty = item.warranty || "";
       const serialNote = (item.serial_note || "").trim();
 
@@ -142,6 +141,13 @@ exports.processCheckout = async (req, res) => {
           `Sản phẩm [${item.sku}] ${item.name} không đủ số lượng tồn kho!`
         );
       }
+
+      // Giá vốn lấy từ kho tại thời điểm bán (không tin giá trị gửi từ giao diện)
+      const [[prodCost]] = await connection.query(
+        `SELECT cost_price FROM products WHERE sku = ?`,
+        [item.sku]
+      );
+      const cost = Number(prodCost?.cost_price) || 0;
 
       if (serialNote) {
         const serialArray = serialNote

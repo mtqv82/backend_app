@@ -14,12 +14,14 @@ exports.getInvoices = async (req, res) => {
         i.discount,
         i.vat_amount,
         i.final_total,
-        i.note AS invoice_note,
+        i.invoice_note,
         i.created_at,
         d.id AS detail_id,
         d.product_sku,
         d.product_name,
         d.qty,
+        d.returned_qty,
+        d.returned_at,
         d.price,
         d.cost_price,
         d.warranty,
@@ -102,10 +104,11 @@ exports.getCustomerHistory = async (req, res) => {
         i.final_total, 
         i.debt_amount, 
         i.created_at,
-        i.note,
+        i.invoice_note AS note,
         d.product_sku,
         d.product_name,
         d.qty,
+        d.returned_qty,
         d.price,
         d.serials
       FROM invoices i 
@@ -160,6 +163,7 @@ exports.getCustomerHistory = async (req, res) => {
           sku: row.product_sku,
           name: row.product_name,
           qty: row.qty,
+          returned_qty: row.returned_qty || 0,
           price: row.price,
           serials: parsedSerials,
         });
@@ -169,7 +173,11 @@ exports.getCustomerHistory = async (req, res) => {
     formattedRows.forEach((inv) => {
       if (inv.raw_items.length > 0) {
         inv.items_list = inv.raw_items
-          .map((item) => `- ${item.qty}x ${item.name}`)
+          .map(
+            (item) =>
+              `- ${item.qty}x ${item.name}` +
+              (item.returned_qty > 0 ? ` (đã trả ${item.returned_qty})` : ""),
+          )
           .join("\n");
       }
     });
@@ -229,20 +237,13 @@ exports.returnInvoiceItems = async (req, res) => {
       }
 
       const remainingQty = boughtQty - item.qty;
-      let queryUpdateName = "";
 
-      if (remainingQty === 0) {
-        queryUpdateName = `CONCAT('<strike>', product_name, '</strike> <br><span style="color: #e74c3c; font-size: 12px; font-style: italic;">(Đã trả ngày ${today})</span>')`;
-      } else {
-        queryUpdateName = `CONCAT(product_name, ' <br><span style="color: #e74c3c; font-size: 12px; font-style: italic;">(Đã trả ${item.qty} cái ngày ${today})</span>')`;
-      }
-
+      // qty = số còn giữ (để tính doanh thu/lãi), returned_qty = số đã trả
       await conn.query(
-        `UPDATE invoice_details 
-         SET qty = ?, 
-             product_name = ${queryUpdateName} 
+        `UPDATE invoice_details
+         SET qty = ?, returned_qty = returned_qty + ?, returned_at = NOW()
          WHERE invoice_id = ? AND product_sku = ?`,
-        [remainingQty, invoiceId, item.sku],
+        [remainingQty, item.qty, invoiceId, item.sku],
       );
 
       totalRefund += originalPrice * item.qty;
@@ -256,10 +257,10 @@ exports.returnInvoiceItems = async (req, res) => {
       `
       UPDATE invoices
       SET final_total = final_total - ?,
-          note = CONCAT(IFNULL(note, ''), ' | Đã nhận trả: ', ?)
+          invoice_note = CONCAT_WS(' | ', NULLIF(invoice_note, ''), CONCAT('Đã nhận trả ', ?, ': ', ?))
       WHERE id = ?
     `,
-      [totalRefund, returnedItemNames, invoiceId],
+      [totalRefund, today, returnedItemNames, invoiceId],
     );
 
     await conn.commit();
@@ -324,9 +325,14 @@ exports.updateInvoiceField = async (req, res) => {
       // B. Đồng bộ ngược lại Danh bạ và các Hóa đơn khác
       if (["customer_name", "customer_phone", "customer_address"].includes(field)) {
 
-        const [inv] = await connection.query(`SELECT customer_id FROM invoices WHERE id = ?`, [id]);
+        const [inv] = await connection.query(
+          `SELECT i.customer_id, c.customer_code FROM invoices i
+           LEFT JOIN customers c ON c.id = i.customer_id WHERE i.id = ?`,
+          [id]
+        );
 
-        if (inv.length > 0 && inv[0].customer_id) {
+        // Khách lẻ dùng chung 1 hồ sơ 'KH-LE' -> chỉ sửa hóa đơn này, không lan sang hóa đơn khác
+        if (inv.length > 0 && inv[0].customer_id && inv[0].customer_code !== "KH-LE") {
           const customerId = inv[0].customer_id;
 
           // Ánh xạ tên cột: invoices -> customers
@@ -361,10 +367,38 @@ exports.updateInvoiceField = async (req, res) => {
         parsedValue = Number(String(value).replace(/[^0-9.-]+/g, "")) || 0;
       }
 
-      await connection.query(
-        `UPDATE invoice_details SET ${field} = ? WHERE id = ?`,
-        [parsedValue, id]
-      );
+      if (field === "category") {
+        // Danh mục hiển thị lấy từ sản phẩm -> sửa ở bảng products
+        await connection.query(
+          `UPDATE products p JOIN invoice_details d ON d.product_sku = p.sku
+           SET p.category = ? WHERE d.id = ?`,
+          [parsedValue, id]
+        );
+      } else {
+        if (field === "qty") {
+          // Bán thêm/bớt -> trừ/cộng lại tồn kho tương ứng
+          const [[old]] = await connection.query(
+            `SELECT qty, product_sku FROM invoice_details WHERE id = ?`,
+            [id]
+          );
+          if (old) {
+            const diff = parsedValue - Number(old.qty);
+            if (diff !== 0) {
+              const [r] = await connection.query(
+                `UPDATE products SET stock = stock - ? WHERE sku = ? AND stock - ? >= 0`,
+                [diff, old.product_sku, diff]
+              );
+              if (r.affectedRows === 0 && diff > 0) {
+                throw new Error("Không đủ tồn kho để tăng số lượng!");
+              }
+            }
+          }
+        }
+        await connection.query(
+          `UPDATE invoice_details SET ${field} = ? WHERE id = ?`,
+          [parsedValue, id]
+        );
+      }
 
     } else {
       throw new Error("Trường dữ liệu không hợp lệ hoặc không được phép sửa!");
