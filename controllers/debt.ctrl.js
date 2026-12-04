@@ -52,7 +52,7 @@ exports.getCustomerDebt = async (req, res) => {
     const [payments] = await db.query(
       `SELECT receipt_code, MIN(created_at) AS created_at, SUM(amount_paid) AS amount,
          MAX(payment_method) AS payment_method, MAX(note) AS note,
-         GROUP_CONCAT(CONCAT('HĐ #', invoice_id, ': ', FORMAT(amount_paid, 0)) SEPARATOR '; ') AS allocations
+         GROUP_CONCAT(CONCAT('HĐ #', invoice_id, ': ', FORMAT(amount_paid, 0, 'de_DE')) SEPARATOR '; ') AS allocations
        FROM debt_payments WHERE customer_id = ?
        GROUP BY receipt_code
        ORDER BY created_at DESC

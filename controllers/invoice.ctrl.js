@@ -81,6 +81,7 @@ exports.getInvoiceDetailById = async (req, res) => {
       SELECT 
         i.*, 
         (SELECT COALESCE(SUM(x.debt_amount),0) FROM invoices x WHERE x.customer_id = i.customer_id) AS customer_total_debt,
+        (SELECT c.customer_code FROM customers c WHERE c.id = i.customer_id) AS customer_code,
         d.id AS detail_id, d.product_sku, d.product_name, d.qty, d.returned_qty, d.price, d.cost_price, d.warranty, d.serials, 
         p.category 
       FROM invoices i

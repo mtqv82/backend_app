@@ -46,7 +46,32 @@ exports.processCheckout = async (req, res) => {
 
     let customerId = null;
 
-    if (cusPhone) {
+    // Khách đã chọn từ danh bạ ở quầy -> dùng đúng hồ sơ đó (kể cả khách không có SĐT)
+    const pickedId = Number(customer.customerId) || 0;
+    let picked = null;
+    if (pickedId) {
+      [[picked]] = await connection.query(
+        `SELECT id, phone FROM customers WHERE id = ? AND customer_code <> 'KH-LE'`,
+        [pickedId]
+      );
+    }
+
+    if (picked) {
+      customerId = picked.id;
+      let newPhone = null;
+      if (cusPhone && !picked.phone) {
+        const [[dup]] = await connection.query(`SELECT id FROM customers WHERE phone = ? LIMIT 1`, [cusPhone]);
+        if (!dup) newPhone = cusPhone;
+      }
+      await connection.query(
+        `UPDATE customers
+         SET name = COALESCE(NULLIF(?, ''), name),
+             address = COALESCE(NULLIF(?, ''), address),
+             phone = COALESCE(?, phone)
+         WHERE id = ?`,
+        [rawName, cusAddress, newPhone, customerId]
+      );
+    } else if (cusPhone) {
       const [existing] = await connection.query(
         `SELECT id FROM customers WHERE phone = ? LIMIT 1`,
         [cusPhone]
