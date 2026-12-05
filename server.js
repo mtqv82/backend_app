@@ -30,6 +30,7 @@ const appLockRoutes = require("./routes/app-lock.routes");
 const costLockRoutes = require("./routes/cost-lock.routes");
 const aiRoutes = require("./routes/ai.routes");
 const newsRoutes = require("./routes/news.routes");
+const backupRoutes = require("./routes/backup.routes");
 
 const app = express();
 const server = http.createServer(app);
@@ -128,6 +129,7 @@ app.use("/api/app-lock", appLockRoutes);
 app.use("/api/cost-lock", costLockRoutes);
 app.use("/api/ai", aiRoutes);
 app.use("/api/news", newsRoutes);
+app.use("/api/backup", backupRoutes);
 io.on("connection", (socket) => {
   console.log(`[Socket] Thiết bị kết nối: ${socket.id}`);
   socket.on("disconnect", () =>
@@ -158,6 +160,7 @@ function startBackendServer() {
     console.log(
       `[QuocVuongPC] LAN API Server & Socket.io đang chạy tại http://0.0.0.0:${port}`,
     );
+    require("./services/backup").startSchedule(); // tự sao lưu hằng ngày (Cài đặt → Sao lưu)
   });
   return server;
 }

@@ -11,7 +11,7 @@ QuocVuongPC_Desktop_LAN/
 ├── main.js           cửa sổ Electron, mở src/index.html
 ├── package.json      thư viện npm, lệnh chạy và đóng gói .exe
 ├── lan-config.json   cấu hình MySQL, cổng, mã kết nối (KHÔNG đưa lên git)
-├── backups/          bản sao lưu database (script đồng bộ tự tạo)
+├── backups/          bản sao lưu mặc định (đổi được trong Cài đặt > Sao lưu)
 └── uploads/          ảnh phiếu bảo hành
 ```
 
@@ -145,7 +145,7 @@ node backend/migrations/dong_bo_cau_truc.js           # xem trước, không đ�
 node backend/migrations/dong_bo_cau_truc.js --apply   # tạo database quocvuong_pc và đủ các bảng
 ```
 
-Script so database với code: thiếu thì thêm, thừa thì xóa, và sao lưu vào `backups/` trước khi sửa database đang có. Chạy lại bao nhiêu lần cũng được. Bước này thay cho việc import file `database/quocvuong_pc.sql` cũ.
+Script so database với code: thiếu thì thêm, thừa thì xóa, và sao lưu (file `..._truoc-cap-nhat.sql` trong thư mục sao lưu) trước khi sửa database đang có. Chạy lại bao nhiêu lần cũng được. Bước này thay cho việc import file `database/quocvuong_pc.sql` cũ.
 
 Khi code thêm bảng hoặc cột mới, phải khai báo vào `SCHEMA` trong `migrations/dong_bo_cau_truc.js`. Nếu không, script coi bảng / cột đó là thừa và xóa.
 
@@ -162,6 +162,19 @@ npm start        # mở phần mềm
 - Máy khác trong mạng: mở phần mềm, vào Cài đặt > Kết nối máy chủ, nhập `IP máy chủ:3456` và Mã kết nối PC. Mã kết nối PC và PIN điện thoại hiện ở trang Cài đặt trên máy chủ. Chưa nhập thì phần mềm dùng `DEFAULT_SERVER_URL` trong `src/js/api/config.js`.
 - Điện thoại: mở `http://IP-máy-chủ:3456`, đăng nhập bằng PIN.
 - Trang quản lý trên trình duyệt chỉ mở được ngay trên máy chủ: `http://127.0.0.1:3456/index.html`.
+
+## Sao lưu dữ liệu
+
+Cài đặt > Sao lưu (`services/backup.js`, API `/api/backup`):
+
+- Mỗi lần sao lưu: database ra 1 file `<database>_<ngày-giờ>_<loại>.sql` (mysqldump của XAMPP); ảnh trong `uploads/` vào 1 file chung `anh_quocvuong.zip`, mỗi lần chỉ thêm ảnh mới, ảnh đã xóa trong phần mềm vẫn giữ. File zip mở được bằng Windows Explorer / 7-Zip.
+- Giữ tất cả các bản, không tự xóa. Loại: `tu-dong` (hằng ngày), `bam-tay` (nút Sao lưu ngay), `truoc-cap-nhat` (script đồng bộ), `truoc-khoi-phuc`.
+- Tự sao lưu hằng ngày lúc giờ đã chọn (mặc định 22:00). Máy chủ tắt đúng giờ đó thì sao lưu bù khi bật lại. Lỗi thì 30 phút sau thử lại.
+- Thư mục lưu mặc định `backups/`, đổi được (vd ổ HDD riêng `E:\SaoLuu_QuocVuong`): đổi thì các bản cũ + file ảnh được chép sang. Ổ đã chọn hỏng / chưa cắm thì vẫn lưu tạm vào `backups/` và báo đỏ.
+- Báo đỏ trong Cài đặt và lúc mở phần mềm khi: lần sao lưu gần nhất lỗi, quá 2 ngày chưa sao lưu, không thấy ổ, ổ còn dưới 2 GB, file ảnh hỏng.
+- Khôi phục: chỉ làm trên máy chủ. Tự sao lưu dữ liệu hiện tại trước, nạp file `.sql`, đồng bộ cấu trúc theo code, chép lại ảnh còn thiếu từ file zip. Lỗi giữa chừng thì tự trả lại như cũ. Các máy khác tự tải lại khi xong.
+- Cấu hình trong `lan-config.json`: `"backup": { "dir": "", "enabled": true, "time": "22:00" }` (`dir` rỗng = `backups/`).
+- Khôi phục tay (khi phần mềm không chạy được): `C:\xampp\mysql\bin\mysql.exe -u root quocvuong_pc < "<file>.sql"`; ảnh thì giải nén `anh_quocvuong.zip` vào `uploads/`.
 
 ## 7. Đóng gói .exe
 

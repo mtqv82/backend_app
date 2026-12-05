@@ -754,13 +754,29 @@ function findMysqldump(given) {
   return null;
 }
 
+// Thư mục sao lưu chọn trong Cài đặt → Sao lưu (lan-config.json "backup.dir"); ổ đó hỏng / chưa cắm thì lưu vào thư mục mặc định
+function backupDir() {
+  const def = path.join(__dirname, "..", "..", "backups");
+  const want = typeof getConfig().backup?.dir === "string" ? getConfig().backup.dir.trim() : "";
+  if (want && path.isAbsolute(want)) {
+    try {
+      fs.mkdirSync(want, { recursive: true });
+      fs.accessSync(want, fs.constants.W_OK);
+      return want;
+    } catch {
+      console.warn(`  Không ghi được vào thư mục sao lưu ${want}, lưu vào ${def}`);
+    }
+  }
+  fs.mkdirSync(def, { recursive: true });
+  return def;
+}
+
 function backup(bin, cfg, db) {
-  const dir = path.join(__dirname, "..", "..", "backups");
-  fs.mkdirSync(dir, { recursive: true });
+  const dir = backupDir();
   const d = new Date();
   const p = (n) => String(n).padStart(2, "0");
   const stamp = `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`;
-  const file = path.join(dir, `${db}_${stamp}.sql`);
+  const file = path.join(dir, `${db}_${stamp}_truoc-cap-nhat.sql`);
   const r = spawnSync(
     bin,
     [
@@ -896,7 +912,7 @@ async function syncSchema({ apply = false, db = null, noBackup = false, mysqldum
         console.log(`\n>>> Database đã khớp với code, không cần làm gì.${warns ? ` Có ${warns} mục (!) cần xem ở trên.` : ""}`);
       } else {
         console.log(`\n>>> Cần làm: ${adds} mục thêm (+), ${dels} mục xóa (-)${warns ? `, ${warns} mục cần sửa tay (!)` : ""}. Chưa thay đổi gì.`);
-        console.log(`    Thực hiện: node ${SELF} --apply${db ? ` --db=${DB}` : ""}   (tự sao lưu trước vào thư mục backups)`);
+        console.log(`    Thực hiện: node ${SELF} --apply${db ? ` --db=${DB}` : ""}   (tự sao lưu trước vào thư mục sao lưu, mặc định backups)`);
       }
       return result;
     }
@@ -963,7 +979,7 @@ async function syncSchema({ apply = false, db = null, noBackup = false, mysqldum
   }
 }
 
-module.exports = { syncSchema };
+module.exports = { syncSchema, findMysqldump };
 
 // ---------------- Chạy tay từ dòng lệnh ----------------
 if (require.main === module) {
