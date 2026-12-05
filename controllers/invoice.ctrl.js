@@ -1,5 +1,14 @@
 const db = require("../config/db");
 const { logMovement } = require("../services/stock");
+const { getPrefixes, invoiceIdFromCode } = require("../services/doc-codes");
+
+// Số tiền / số lượng gõ tay: VNĐ không có số lẻ nên bỏ hết dấu chấm, phẩy, "đ"...
+// "1.600.000 đ" -> 1600000. (Trước đây giữ lại dấu chấm nên "1.600.000" thành 0, "160.000" thành 160.)
+function parseWholeNumber(value) {
+  const s = String(value ?? "").trim();
+  if (s.startsWith("-")) throw new Error("Không được nhập số âm.");
+  return Number(s.replace(/\D/g, "")) || 0;
+}
 
 exports.getInvoices = async (req, res) => {
   try {
@@ -60,9 +69,11 @@ exports.getInvoices = async (req, res) => {
         d.product_name LIKE ? OR 
         d.product_sku LIKE ? OR 
         d.serials LIKE ? OR
-        CAST(i.id AS CHAR) LIKE ?
+        CAST(i.id AS CHAR) LIKE ? OR
+        i.id = ?
       )`;
-      params.push(kw, kw, kw, kw, kw, kw);
+      // gõ mã in trên phiếu (HD-000128) cũng ra hóa đơn
+      params.push(kw, kw, kw, kw, kw, kw, invoiceIdFromCode(keyword, (await getPrefixes()).order));
     }
 
     sql += ` ORDER BY i.created_at DESC, i.id DESC, d.id ASC`;
@@ -288,14 +299,17 @@ exports.returnInvoiceItems = async (req, res) => {
     await conn.query("UPDATE invoices SET paid_amount = ?, debt_amount = ? WHERE id = ?", [newPaid, newDebt, invoiceId]);
     const debtReduced = oldDebt - newDebt;
 
+    // Tổng mới = newFinal (không âm: HĐ có chiết khấu thì giá trị hàng trả có thể lớn hơn tổng HĐ).
+    // sub_total tính lại từ các món còn giữ (qty đã trừ phần trả), giống khi sửa hóa đơn.
     await conn.query(
       `
       UPDATE invoices
-      SET final_total = final_total - ?,
+      SET final_total = ?,
+          sub_total = (SELECT COALESCE(SUM(d.qty * d.price), 0) FROM invoice_details d WHERE d.invoice_id = ?),
           invoice_note = CONCAT_WS(' | ', NULLIF(invoice_note, ''), CONCAT('Đã nhận trả ', ?, ': ', ?))
       WHERE id = ?
     `,
-      [totalRefund, today, returnedItemNames, invoiceId],
+      [newFinal, invoiceId, today, returnedItemNames, invoiceId],
     );
 
     await conn.commit();
@@ -356,6 +370,10 @@ exports.updateInvoiceField = async (req, res) => {
       if (field === "customer_phone" && (!value || value.trim() === "")) {
         finalValue = null;
       }
+      // Chiết khấu là số tiền: "50.000" -> 50000 (để nguyên thì MySQL hiểu thành 50)
+      if (field === "discount") {
+        finalValue = parseWholeNumber(value);
+      }
 
       // A. Cập nhật hóa đơn hiện tại
       await connection.query(
@@ -403,9 +421,9 @@ exports.updateInvoiceField = async (req, res) => {
 
       let parsedValue = value;
 
-      // Nếu là trường số liệu thì lọc bỏ chữ/dấu phẩy (vd: "150,000 đ" -> 150000)
+      // Số lượng / giá: bỏ dấu chấm, phẩy, chữ (vd: "1.600.000 đ" -> 1600000)
       if (["qty", "price", "cost_price"].includes(field)) {
-        parsedValue = Number(String(value).replace(/[^0-9.-]+/g, "")) || 0;
+        parsedValue = parseWholeNumber(value);
       }
 
       if (field === "category") {

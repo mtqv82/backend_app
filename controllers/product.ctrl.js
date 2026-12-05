@@ -299,13 +299,100 @@ exports.updateProductField = async (req, res) => {
     conn.release();
   }
 };
-// Chuẩn hóa tình trạng hàng về đúng 3 giá trị giao diện dùng
+// ---------- Đọc ô Excel ----------
+const cellText = (v) => (v === undefined || v === null ? "" : String(v).trim());
+// Bỏ dấu, chữ thường: "Hàng Cũ" -> "hang cu"
+const plain = (s) =>
+  cellText(s)
+    .normalize("NFD")
+    .replace(/[̀-ͯ]/g, "")
+    .replace(/đ/gi, "d")
+    .toLowerCase();
+
+// Tình trạng -> đúng 1 trong 3 giá trị giao diện dùng. Trống -> null, không hiểu -> undefined
 function normalizeCondition(raw) {
-  const s = String(raw || "").trim().toLowerCase();
-  if (!s) return "Mới 100%";
+  const s = plain(raw);
+  if (!s) return null;
   if (s.includes("like")) return "Like New 99%";
-  if (s.includes("cũ") || s.includes("2nd") || s.includes("used")) return "Hàng Cũ (2nd)";
-  return "Mới 100%";
+  if (/(^|[^a-z])(cu|2nd|used)([^a-z]|$)/.test(s)) return "Hàng Cũ (2nd)";
+  if (/(^|[^a-z])(moi|new)([^a-z]|$)|100/.test(s)) return "Mới 100%";
+  return undefined;
+}
+
+// Số ghi kiểu 1250000 / "1250000" / "1.250.000" / "1,250,000". Trống -> null, sai -> NaN.
+// round: ô số lẻ (VD giá tính bằng công thức) thì làm tròn; không có round thì số lẻ là sai.
+function parseWholeNumber(v, max, round) {
+  let n;
+  if (typeof v === "number") n = round ? Math.round(v) : Number.isInteger(v) ? v : NaN;
+  else {
+    const s = cellText(v).toLowerCase().replace(/\s+/g, "").replace(/(vnđ|vnd|đ)$/, "");
+    if (!s) return null;
+    if (/^\d+$/.test(s)) n = Number(s);
+    else if (/^\d{1,3}([.,]\d{3})+$/.test(s)) n = Number(s.replace(/[.,]/g, ""));
+    else return NaN;
+  }
+  return Number.isFinite(n) && n >= 0 && n <= max ? n : NaN;
+}
+
+// Bảo hành: chỉ ghi số -> "N Tháng" (0 -> Không BH); chữ giữ nguyên. Trống -> null
+function parseWarranty(v) {
+  const s = cellText(v);
+  if (!s) return null;
+  if (typeof v === "number" || /^\d+$/.test(s)) {
+    const n = Number(s);
+    if (!Number.isInteger(n) || n < 0 || n > 120) return NaN;
+    return n === 0 ? "Không BH" : `${n} Tháng`;
+  }
+  return s;
+}
+
+/** Kiểm tra + chuẩn hóa 1 dòng Excel. Ô trống -> null (SP mới lấy mặc định, SP đã có giữ nguyên). */
+function readImportRow(p, index) {
+  const errors = [];
+  const text = (v, label, max) => {
+    const s = cellText(v);
+    if (s.length > max) errors.push(`${label} dài quá ${max} ký tự`);
+    return s || null;
+  };
+  const number = (v, label, max, hint, round = false) => {
+    const n = parseWholeNumber(v, max, round);
+    if (Number.isNaN(n)) errors.push(`${label} "${cellText(v)}" ${hint}`);
+    return Number.isNaN(n) ? null : n;
+  };
+  const money = (v, label) => number(v, label, 1e12, "không phải số tiền (ghi 1250000 hoặc 1.250.000)", true);
+
+  const condition = normalizeCondition(p.condition);
+  if (condition === undefined) {
+    errors.push(`Tình trạng "${cellText(p.condition)}" không rõ, ghi Mới 100% / Like New 99% / Hàng Cũ (2nd)`);
+  }
+  const warranty = parseWarranty(p.warranty);
+  if (Number.isNaN(warranty)) errors.push(`Bảo hành "${cellText(p.warranty)}" không hợp lệ (VD: 12, 12 Tháng, 1 năm)`);
+
+  const rawSerials = Array.isArray(p.serial_numbers) ? p.serial_numbers : String(p.serial_numbers ?? "").split(/[\n,;]+/);
+  const serials = [...new Set(rawSerials.map(cellText).filter(Boolean))];
+  const longSerial = serials.find((s) => s.length > 100);
+  if (longSerial) errors.push(`S/N "${longSerial.slice(0, 30)}..." dài quá 100 ký tự`);
+
+  const row = {
+    row: Number(p.row) || index + 1,
+    sku: text(p.sku, "Mã SKU", 50),
+    autoSku: !!p.autoSku,
+    name: text(p.name, "Tên sản phẩm", 255),
+    category: text(p.category, "Loại linh kiện", 50),
+    brand: text(p.brand, "Hãng", 100),
+    supplier: text(p.supplier, "Nhà cung cấp", 150),
+    condition: condition || null,
+    stock: number(p.stock, "Tồn kho", 1e6, "không phải số nguyên"),
+    costPrice: money(p.costPrice, "Giá vốn"),
+    dealerPrice: money(p.dealerPrice, "Giá thợ"),
+    retailPrice: money(p.retailPrice, "Giá lẻ"),
+    warranty: Number.isNaN(warranty) ? null : warranty,
+    note: cellText(p.note) || null,
+    serials,
+  };
+  if (warranty && warranty.length > 100) errors.push("Bảo hành dài quá 100 ký tự");
+  if (!row.sku) errors.push("thiếu Mã SKU");
+  return { row, errors: errors.map((e) => `Dòng ${row.row}: ${e}`) };
 }
 
 // Tiền tố SKU cho danh mục mới: bỏ dấu, viết hoa, tối đa 4 ký tự
@@ -318,24 +405,35 @@ const categoryPrefix = (name) =>
     .toUpperCase()
     .slice(0, 4) || "SP";
 
-// Nhập hàng loạt từ Excel
+// Nhập hàng loạt từ Excel (file mẫu: src/js/excel/product-excel-template.js)
+// - SKU chưa có: tạo sản phẩm mới, ô trống lấy mặc định (loại Khác, hãng đoán từ tên, Mới 100%, bảo hành theo tình trạng).
+// - SKU đã có: cộng thêm tồn kho; ô nào có điền thì cập nhật, ô trống giữ nguyên.
+// - Có S/N: tồn kho cộng theo số S/N thêm được; S/N đã có trong máy thì bỏ qua và báo lại.
+// - Dòng nào sai (giá không phải số...) thì không nhập gì cả, trả về danh sách lỗi theo số dòng Excel.
 exports.importExcel = async (req, res) => {
+  const rows = [];
+  const errors = [];
+  (Array.isArray(req.body) ? req.body : []).forEach((p, i) => {
+    if (!p || typeof p !== "object" || !cellText(p.name)) return; // dòng không có tên: bỏ qua
+    const r = readImportRow(p, i);
+    rows.push(r.row);
+    errors.push(...r.errors);
+  });
+  if (errors.length) {
+    return res.status(400).json({ error: `Chưa nhập gì: file có ${errors.length} lỗi, sửa rồi nhập lại.`, errors: errors.slice(0, 200) });
+  }
+  if (rows.length === 0) return res.status(400).json({ error: "Không có dòng nào có Tên sản phẩm để nhập." });
+
   const conn = await db.getConnection();
   try {
     await conn.beginTransaction();
-    const products = req.body; // Mảng danh sách linh kiện gửi từ Frontend
-    let imported = 0;
+    let created = 0;
+    let updated = 0;
+    const skippedSerials = [];
 
-    for (let p of products) {
-      if (!p.name) continue; // Bỏ qua nếu dòng đó không có tên sản phẩm
-
-      let finalStock = parseInt(p.stock) || 0;
-      if (p.serial_numbers && p.serial_numbers.length > 0) {
-        finalStock = p.serial_numbers.length; // Ưu tiên số lượng S/N
-      }
-
+    for (const p of rows) {
       // SKU do app tự sinh mà lỡ trùng -> đổi SKU khác, KHÔNG được đè lên sản phẩm có sẵn.
-      // SKU do người dùng tự ghi trong Excel -> nếu đã có thì cộng gộp tồn kho (cố ý).
+      // SKU do người dùng tự ghi trong Excel -> nếu đã có thì nhập thêm vào sản phẩm đó (cố ý).
       if (p.autoSku) {
         let candidate = p.sku;
         for (let i = 2; ; i++) {
@@ -345,64 +443,77 @@ exports.importExcel = async (req, res) => {
         }
         p.sku = candidate;
       }
-      p.condition = normalizeCondition(p.condition);
-      p.category = (p.category || "").toString().trim() || "Khác";
-      p.brand = (p.brand || "").toString().trim() || (await detectBrandFromDb(conn, p.name, p.category));
 
-      const [[prev]] = await conn.query("SELECT stock FROM products WHERE sku = ?", [p.sku]);
-      await conn.query(
-        `INSERT INTO products (sku, name, category, brand, item_condition, stock, cost_price, dealer_price, retail_price, warranty, note)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-         ON DUPLICATE KEY UPDATE 
-         name=VALUES(name), stock=stock+VALUES(stock), cost_price=VALUES(cost_price), retail_price=VALUES(retail_price)`,
-        [
-          p.sku,
-          p.name,
-          p.category,
-          p.brand,
-          p.condition,
-          finalStock,
-          p.costPrice ? p.costPrice.toString().replace(/\D/g, "") : 0,
-          p.dealerPrice ? p.dealerPrice.toString().replace(/\D/g, "") : 0,
-          p.retailPrice ? p.retailPrice.toString().replace(/\D/g, "") : 0,
-          p.warranty,
-          p.note,
-        ],
-      );
+      const [[prev]] = await conn.query("SELECT id, sku FROM products WHERE sku = ? FOR UPDATE", [p.sku]);
+      if (prev) p.sku = prev.sku; // gõ "tst-001" vẫn ghi thẻ kho / S/N theo đúng mã "TST-001"
+      const supplierId = p.supplier ? await findOrCreateSupplier(conn, p.supplier) : null;
+      const qty = p.serials.length ? 0 : p.stock ?? 0; // có S/N thì cộng theo số S/N thêm được (bên dưới)
+      let { category, brand } = p;
+
+      if (prev) {
+        await conn.query(
+          `UPDATE products SET name = ?, category = COALESCE(?, category), brand = COALESCE(?, brand),
+             supplier_id = COALESCE(?, supplier_id), item_condition = COALESCE(?, item_condition),
+             cost_price = COALESCE(?, cost_price), dealer_price = COALESCE(?, dealer_price),
+             retail_price = COALESCE(?, retail_price), warranty = COALESCE(?, warranty), note = COALESCE(?, note),
+             stock = stock + ?
+           WHERE id = ?`,
+          [
+            p.name, category, brand, supplierId, p.condition, p.costPrice, p.dealerPrice, p.retailPrice,
+            p.warranty, p.note, qty, prev.id,
+          ],
+        );
+        updated++;
+      } else {
+        category = category || "Khác";
+        brand = brand || (await detectBrandFromDb(conn, p.name, category));
+        const condition = p.condition || "Mới 100%";
+        await conn.query(
+          `INSERT INTO products (sku, name, category, brand, supplier_id, item_condition, stock, cost_price, dealer_price, retail_price, warranty, note)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          [
+            p.sku, p.name, category, brand || "", supplierId, condition, qty,
+            p.costPrice ?? 0, p.dealerPrice ?? 0, p.retailPrice ?? 0,
+            p.warranty || defaultWarranty(condition), p.note || "",
+          ],
+        );
+        created++;
+      }
+
+      // S/N đã có trong máy (kể cả đã bán) -> bỏ qua, không cộng tồn kho
+      let added = 0;
+      for (const sn of p.serials) {
+        const [r] = await conn.query(
+          "INSERT IGNORE INTO product_serials (product_sku, serial_number, status) VALUES (?, ?, 'IN_STOCK')",
+          [p.sku, sn],
+        );
+        if (r.affectedRows) added++;
+        else skippedSerials.push(`${sn} (dòng ${p.row})`);
+      }
+      if (added) await conn.query("UPDATE products SET stock = stock + ? WHERE sku = ?", [added, p.sku]);
 
       await logMovement(conn, {
-        sku: p.sku, change: finalStock, type: "IMPORT", note: prev ? "Nhập Excel (cộng thêm)" : "Nhập Excel (sản phẩm mới)",
+        sku: p.sku,
+        change: p.serials.length ? added : qty,
+        type: "IMPORT",
+        note: prev ? "Nhập Excel (cộng thêm)" : "Nhập Excel (sản phẩm mới)",
       });
 
-      // ==========================================
-      // TỰ ĐỘNG LƯU THƯƠNG HIỆU MỚI TỪ EXCEL
-      // ==========================================
-      if (p.brand) {
-        await conn.query("INSERT IGNORE INTO brands (name) VALUES (?)", [p.brand]);
+      // Hãng / loại mới -> thêm vào danh sách để hiện ở bộ lọc và ô chọn
+      if (brand) await conn.query("INSERT IGNORE INTO brands (name) VALUES (?)", [brand]);
+      if (category) {
+        await conn.query("INSERT IGNORE INTO categories (name, prefix) VALUES (?, ?)", [category, categoryPrefix(category)]);
       }
-      // Danh mục mới trong Excel -> thêm vào bảng danh mục để hiện trên tab lọc
-      await conn.query("INSERT IGNORE INTO categories (name, prefix) VALUES (?, ?)", [
-        p.category,
-        categoryPrefix(p.category),
-      ]);
-      // ==========================================
-
-      // Thêm các mã S/N (Dùng INSERT IGNORE để bỏ qua nếu mã S/N bị trùng)
-      if (p.serial_numbers && p.serial_numbers.length > 0) {
-        for (let sn of p.serial_numbers) {
-          await conn.query(
-            `INSERT IGNORE INTO product_serials (product_sku, serial_number, status) VALUES (?, ?, 'IN_STOCK')`,
-            [p.sku, sn],
-          );
-        }
-      }
-      imported++;
     }
 
     await conn.commit();
-    res.json({ message: `Đã nhập thành công ${imported} dòng sản phẩm!` });
+    const parts = [];
+    if (created) parts.push(`${created} sản phẩm mới`);
+    if (updated) parts.push(`${updated} dòng nhập thêm vào sản phẩm đã có`);
+    res.json({ message: `Đã nhập ${rows.length} dòng: ${parts.join(", ")}.`, created, updated, skippedSerials });
   } catch (err) {
     await conn.rollback();
+    console.error("LỖI NHẬP EXCEL:", err.message);
     res.status(500).json({ error: err.message });
   } finally {
     conn.release();

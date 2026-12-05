@@ -1,4 +1,5 @@
 const db = require("../config/db");
+const { getPrefixes } = require("../services/doc-codes");
 
 exports.getWarranties = async (req, res) => {
   try {
@@ -28,7 +29,8 @@ exports.addWarranty = async (req, res) => {
     const yy = String(now.getFullYear()).slice(-2);
 
     const random = Math.floor(1000 + Math.random() * 9000);
-    const ticket_code = `BH${dd}${mm}${yy}-${random}`;
+    const { warranty: prefix } = await getPrefixes();
+    const ticket_code = `${prefix}${dd}${mm}${yy}-${random}`;
 
     const { receive_date, return_date, status } = req.body;
     const [result] = await db.query(

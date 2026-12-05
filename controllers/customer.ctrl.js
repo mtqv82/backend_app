@@ -34,6 +34,18 @@ exports.updateCustomerField = async (req, res) => {
       return res.status(400).json({ error: "Trường dữ liệu không được phép chỉnh sửa!" });
     }
 
+    // Hồ sơ chung "Khách lẻ" (KH-LE) gắn với mọi hóa đơn khách vãng lai: sửa ở đây sẽ ghi đè
+    // tên/SĐT/địa chỉ lên TẤT CẢ các hóa đơn đó (bước đồng bộ bên dưới) -> không cho sửa.
+    const [[cus]] = await connection.query("SELECT customer_code FROM customers WHERE id = ?", [id]);
+    if (!cus) {
+      return res.status(404).json({ error: "Không tìm thấy khách hàng." });
+    }
+    if (cus.customer_code === "KH-LE") {
+      return res.status(400).json({
+        error: "Đây là hồ sơ chung cho khách vãng lai, không sửa được. Muốn sửa tên/SĐT thì sửa trên từng hóa đơn.",
+      });
+    }
+
     await connection.beginTransaction();
 
     // 2. Xử lý đặc biệt cho Số điện thoại (chống lỗi Duplicate NULL/rỗng như lúc thanh toán)

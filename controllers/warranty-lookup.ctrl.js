@@ -1,6 +1,7 @@
 // TRA CỨU HẠN BẢO HÀNH hàng đã bán: theo Serial, SĐT, mã hóa đơn hoặc mã SP
 const db = require("../config/db");
 const { warrantyExpiry } = require("../services/warranty-term");
+const { getPrefixes, invoiceIdFromCode } = require("../services/doc-codes");
 
 exports.lookup = async (req, res) => {
   try {
@@ -8,7 +9,7 @@ exports.lookup = async (req, res) => {
     if (q.length < 2) return res.json({ q, items: [] });
 
     const digits = q.replace(/\D/g, "");
-    const invoiceId = /^#?\d{1,7}$/.test(q) ? Number(digits) : 0;
+    const invoiceId = invoiceIdFromCode(q, (await getPrefixes()).order); // 128, #128, HD-000128
     const where = ["d.serials LIKE ?", "d.product_sku = ?"];
     const params = [`%${q}%`, q];
     if (invoiceId) {

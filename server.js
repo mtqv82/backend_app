@@ -24,6 +24,7 @@ const systemRoutes = require("./routes/system.routes");
 const supplierRoutes = require("./routes/supplier.routes");
 const purchaseRoutes = require("./routes/purchase.routes");
 const debtRoutes = require("./routes/debt.routes");
+const dashboardRoutes = require("./routes/dashboard.routes");
 
 const app = express();
 const server = http.createServer(app);
@@ -32,6 +33,8 @@ const io = new Server(server, { cors: { origin: "*" } });
 app.set("io", io);
 
 app.use(cors());
+// Nhập Excel gửi cả file trong 1 lần (vài trăm dòng đã quá mức mặc định 100kb)
+app.use("/api/products/import", express.json({ limit: "20mb" }));
 app.use(express.json());
 
 // Trang quản lý (index.html) chỉ mở được ngay trên máy chủ (127.0.0.1).
@@ -112,6 +115,7 @@ app.use("/api/system", systemRoutes);
 app.use("/api/suppliers", supplierRoutes);
 app.use("/api/purchases", purchaseRoutes);
 app.use("/api/debts", debtRoutes);
+app.use("/api/dashboard", dashboardRoutes);
 io.on("connection", (socket) => {
   console.log(`[Socket] Thiết bị kết nối: ${socket.id}`);
   socket.on("disconnect", () =>
@@ -148,4 +152,19 @@ function startBackendServer() {
 
 module.exports = { startBackendServer, app, server, io };
 
-if (require.main === module) startBackendServer();
+// `node backend/server.js`: đồng bộ cấu trúc database theo code trước (migrations/dong_bo_cau_truc.js,
+// chỉ khi MySQL ở chính máy này), xong mới mở cổng. Lỗi đồng bộ thì báo rồi vẫn chạy server như cũ.
+// Bỏ qua bước đồng bộ: node backend/server.js --khong-dong-bo
+if (require.main === module) {
+  (async () => {
+    if (!process.argv.includes("--khong-dong-bo")) {
+      try {
+        await require("./migrations/dong_bo_cau_truc").syncSchema({ apply: true, auto: true });
+      } catch (err) {
+        console.error(`[QuocVuongPC] Đồng bộ cấu trúc database không thành công: ${err.message}`);
+        console.error("[QuocVuongPC] Server vẫn chạy với database hiện tại.");
+      }
+    }
+    startBackendServer();
+  })();
+}
