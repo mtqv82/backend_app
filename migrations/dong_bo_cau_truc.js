@@ -328,6 +328,34 @@ const SCHEMA = [
     ],
     indexes: [uniq("ticket_code", "ticket_code")],
   },
+  {
+    table: "quotations",
+    about: "báo giá / cấu hình build PC",
+    columns: [
+      ID,
+      col("code", "VARCHAR(30) NOT NULL COMMENT 'BG-YYMMDD-NNN'"),
+      col("title", "VARCHAR(255) NULL COMMENT 'Tên cấu hình, VD: PC Gaming i5 12400F'"),
+      col("customer_id", "INT NULL"),
+      col("customer_name", "VARCHAR(150) NULL"),
+      col("customer_phone", "VARCHAR(20) NULL"),
+      col("price_mode", "VARCHAR(10) NOT NULL DEFAULT 'retail' COMMENT 'retail = giá lẻ, dealer = giá thợ'"),
+      col("items", "LONGTEXT NOT NULL COMMENT 'JSON danh sách món'"),
+      col("subtotal", "BIGINT NOT NULL DEFAULT 0"),
+      col("discount", "BIGINT NOT NULL DEFAULT 0"),
+      col("vat_percent", "DECIMAL(5,2) NOT NULL DEFAULT 0"),
+      col("total", "BIGINT NOT NULL DEFAULT 0"),
+      col("cost_total", "BIGINT NOT NULL DEFAULT 0 COMMENT 'Tổng giá vốn lúc lưu'"),
+      col("note", "TEXT NULL"),
+      col("status", "VARCHAR(30) NOT NULL DEFAULT 'Mới' COMMENT 'Mới / Đã gửi khách / Đã chốt / Hủy'"),
+      col("created_at", "DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP"),
+      col("updated_at", "DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP"),
+    ],
+    indexes: [
+      uniq("uq_quotations_code", "code"),
+      key("idx_q_created", "created_at"),
+      key("idx_q_phone", "customer_phone"),
+    ],
+  },
 ];
 
 // Cột cũ code không dùng nữa nhưng có dữ liệu cần giữ: gộp sang cột mới trước khi xóa.
