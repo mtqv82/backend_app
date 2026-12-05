@@ -29,7 +29,7 @@ function aiConf() {
     failover: raw.failover !== false,
     mask_customers: raw.mask_customers !== false,
     claude: { model: "claude-opus-5-5", effort: "medium", balance_usd: 0, spent_usd: 0, ...legacy, ...(raw.claude || {}) },
-    openai: { model: "", price_in: 0, price_out: 0, balance_usd: 0, spent_usd: 0, ...(raw.openai || {}) },
+    openai: { model: "", effort: "", price_in: 0, price_out: 0, balance_usd: 0, spent_usd: 0, ...(raw.openai || {}) },
   };
 }
 function saveAiConf(conf) {
@@ -68,7 +68,7 @@ function publicConf() {
     failover: c.failover,
     mask_customers: c.mask_customers,
     claude: pub("claude", { effort: c.claude.effort, models: claude.MODELS }),
-    openai: pub("openai", { price_in: Number(c.openai.price_in) || 0, price_out: Number(c.openai.price_out) || 0 }),
+    openai: pub("openai", { effort: c.openai.effort || "", price_in: Number(c.openai.price_in) || 0, price_out: Number(c.openai.price_out) || 0 }),
   };
 }
 
@@ -101,6 +101,10 @@ exports.saveConfig = (req, res) => {
         c.claude.effort = x.effort;
       }
       if (p === "openai") {
+        if (x.effort !== undefined) {
+          if (!openai.EFFORTS.includes(x.effort)) return res.status(400).json({ error: "Mức suy nghĩ OpenAI không hợp lệ." });
+          c.openai.effort = x.effort;
+        }
         if (x.price_in !== undefined) c.openai.price_in = money(x.price_in);
         if (x.price_out !== undefined) c.openai.price_out = money(x.price_out);
       }
@@ -177,9 +181,9 @@ exports.chat = async (req, res) => {
 
   const conf = aiConf();
   const other = conf.primary === "claude" ? "openai" : "claude";
-  const order = [conf.primary];
-  if (conf.failover && hasKey(other, conf)) order.push(other);
-  if (!hasKey(conf.primary, conf) && hasKey(other, conf) && !order.includes(other)) order.push(other);
+  // Bên chính chưa có key mà bên kia có: dùng thẳng bên kia, không báo "chuyển bên" mỗi câu
+  const order = !hasKey(conf.primary, conf) && hasKey(other, conf) ? [other] : [conf.primary];
+  if (conf.failover && order[0] === conf.primary && hasKey(other, conf)) order.push(other);
   const ctx = { mask: conf.mask_customers };
 
   res.writeHead(200, {

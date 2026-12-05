@@ -1,12 +1,18 @@
-// Gọi OpenAI (Chat Completions, SDK openai): stream + vòng gọi công cụ, dùng chung bộ công cụ với Claude
+// Gọi OpenAI qua Responses API (SDK openai): stream + vòng gọi công cụ, dùng chung bộ công cụ với Claude.
+// Dùng Responses vì các model mới không cho dùng công cụ + suy nghĩ qua Chat Completions.
+// store:false -> OpenAI không lưu hội thoại; phần suy nghĩ được gửi kèm dạng mã hóa (reasoning.encrypted_content).
 const OpenAI = require("openai").default || require("openai");
 const { TOOLS, TOOL_LABELS, runTool } = require("./ai-tools");
 const { SYSTEM, todayText, AiError, MAX_ROUNDS } = require("./ai-prompt");
 
-const OA_TOOLS = TOOLS.map((t) => ({
+const RESP_TOOLS = TOOLS.map((t) => ({
   type: "function",
-  function: { name: t.name, description: t.description, parameters: t.input_schema },
+  name: t.name,
+  description: t.description,
+  parameters: t.input_schema,
+  strict: false,
 }));
+const EFFORTS = ["", "none", "low", "medium", "high"]; // "" = để model tự chọn (không gửi)
 
 let cached = { key: null, client: null };
 function client(conf) {
@@ -27,79 +33,87 @@ function translate(err) {
       return new AiError("Tài khoản OpenAI hết tiền / hết hạn mức.", "credit");
     return new AiError("OpenAI đang vượt giới hạn gọi API.", "rate");
   }
-  if (err instanceof OpenAI.BadRequestError) return new AiError("OpenAI từ chối yêu cầu: " + String(err.message || "").slice(0, 200), "other");
+  if (err instanceof OpenAI.BadRequestError) return new AiError("OpenAI từ chối yêu cầu: " + String(err.message || "").slice(0, 240), "other");
   if (err instanceof OpenAI.InternalServerError) return new AiError("Máy chủ OpenAI đang quá tải.", "overload");
   if (err instanceof OpenAI.APIConnectionError) return new AiError("Không kết nối được tới OpenAI (kiểm tra Internet của máy chủ).", "network");
-  if (err instanceof OpenAI.APIError) return new AiError("Lỗi OpenAI: " + String(err.message || "").slice(0, 200), "other");
-  return new AiError("Lỗi OpenAI: " + String(err?.message || err).slice(0, 200), "other");
+  if (err instanceof OpenAI.APIError) return new AiError("Lỗi OpenAI: " + String(err.message || "").slice(0, 240), "other");
+  return new AiError("Lỗi OpenAI: " + String(err?.message || err).slice(0, 240), "other");
 }
 
 const costOf = (conf, input, output) => (input * (Number(conf.price_in) || 0) + output * (Number(conf.price_out) || 0)) / 1e6;
 
+/** Chạy 1 lượt Responses (stream). Trả về response cuối cùng. */
+async function streamOnce(c, params, send, signal) {
+  const stream = await c.responses.create({ ...params, stream: true }, { signal });
+  let final = null;
+  for await (const ev of stream) {
+    switch (ev.type) {
+      case "response.output_text.delta":
+        send({ t: "text", d: ev.delta });
+        break;
+      case "response.refusal.delta":
+        break;
+      case "response.completed":
+      case "response.incomplete":
+        final = ev.response;
+        break;
+      case "response.failed":
+        throw new AiError("OpenAI lỗi: " + (ev.response?.error?.message || "không rõ"), "overload");
+      case "error":
+        throw new AiError("OpenAI lỗi: " + (ev.message || ev.code || "không rõ"), "other");
+    }
+  }
+  if (!final) throw new AiError("OpenAI ngắt kết nối giữa chừng.", "network");
+  return final;
+}
+
 async function run({ conf, history, send, ctx, signal }) {
   if (!conf.model) throw new AiError("Chưa chọn model OpenAI trong Cài đặt AI.", "other");
   const c = client(conf);
-  const messages = [
-    { role: "system", content: SYSTEM },
-    ...history.map((m, i) => (i === history.length - 1 ? { role: "user", content: `${todayText()}\n${m.content}` } : m)),
-  ];
+  const input = history.map((m, i) =>
+    i === history.length - 1 ? { role: "user", content: `${todayText()}\n${m.content}` } : { role: m.role, content: m.content },
+  );
+  const base = {
+    model: conf.model,
+    instructions: SYSTEM,
+    tools: RESP_TOOLS,
+    store: false,
+    include: ["reasoning.encrypted_content"],
+  };
+  if (conf.effort) base.reasoning = { effort: conf.effort };
   const u = { input: 0, output: 0 };
   try {
     for (let round = 0; round < MAX_ROUNDS; round++) {
-      const stream = await c.chat.completions.create(
-        { model: conf.model, messages, tools: OA_TOOLS, stream: true, stream_options: { include_usage: true } },
-        { signal },
-      );
-      let text = "";
-      let finish = null;
-      const calls = [];
-      for await (const chunk of stream) {
-        if (chunk.usage) {
-          u.input += chunk.usage.prompt_tokens || 0;
-          u.output += chunk.usage.completion_tokens || 0;
-        }
-        const ch = chunk.choices?.[0];
-        if (!ch) continue;
-        const d = ch.delta || {};
-        if (d.content) {
-          text += d.content;
-          send({ t: "text", d: d.content });
-        }
-        for (const tc of d.tool_calls || []) {
-          const call = (calls[tc.index] ||= { id: "", name: "", args: "" });
-          if (tc.id) call.id = tc.id;
-          if (tc.function?.name) call.name = tc.function.name;
-          if (tc.function?.arguments) call.args += tc.function.arguments;
-        }
-        if (d.refusal) throw new AiError("OpenAI từ chối trả lời câu này.", "refusal");
-        if (ch.finish_reason) finish = ch.finish_reason;
-      }
-      const list = calls.filter(Boolean);
-      if (finish === "content_filter") throw new AiError("OpenAI chặn câu trả lời này (bộ lọc nội dung).", "refusal");
-      if (!list.length) {
-        if (finish === "length") send({ t: "note", d: "Câu trả lời quá dài nên bị cắt." });
+      const resp = await streamOnce(c, { ...base, input }, send, signal);
+      u.input += resp.usage?.input_tokens || 0;
+      u.output += resp.usage?.output_tokens || 0;
+
+      const output = resp.output || [];
+      const refused = output.some((it) => it.type === "message" && (it.content || []).some((p) => p.type === "refusal"));
+      const calls = output.filter((it) => it.type === "function_call");
+      const cut = resp.status === "incomplete" ? resp.incomplete_details?.reason : null;
+      if (cut === "content_filter" || (refused && !calls.length)) throw new AiError("OpenAI từ chối trả lời câu này.", "refusal");
+      if (!calls.length) {
+        if (cut) send({ t: "note", d: "Câu trả lời quá dài nên bị cắt." });
         break;
       }
-      if (finish === "length") throw new AiError("Yêu cầu công cụ bị cắt giữa chừng, hãy hỏi lại ngắn hơn.");
+      if (cut) throw new AiError("Yêu cầu công cụ bị cắt giữa chừng, hãy hỏi lại ngắn hơn.");
 
-      messages.push({
-        role: "assistant",
-        content: text || null,
-        tool_calls: list.map((x) => ({ id: x.id, type: "function", function: { name: x.name, arguments: x.args } })),
-      });
+      // Gửi lại toàn bộ output (gồm suy nghĩ đã mã hóa + lệnh gọi công cụ) rồi thêm kết quả
+      input.push(...output);
       const results = await Promise.all(
-        list.map(async (x) => {
-          send({ t: "tool", label: TOOL_LABELS[x.name] || x.name });
-          let content;
+        calls.map(async (call) => {
+          send({ t: "tool", label: TOOL_LABELS[call.name] || call.name });
+          let out;
           try {
-            content = await runTool(x.name, x.args ? JSON.parse(x.args) : {}, ctx);
+            out = await runTool(call.name, call.arguments ? JSON.parse(call.arguments) : {}, ctx);
           } catch (e) {
-            content = `Lỗi: ${e.message}`;
+            out = `Lỗi: ${e.message}`;
           }
-          return { role: "tool", tool_call_id: x.id, content };
+          return { type: "function_call_output", call_id: call.call_id, output: out };
         }),
       );
-      messages.push(...results);
+      input.push(...results);
       if (round === MAX_ROUNDS - 1) send({ t: "note", d: "Đã tra cứu quá nhiều bước, dừng lại." });
     }
   } catch (err) {
@@ -112,11 +126,10 @@ async function run({ conf, history, send, ctx, signal }) {
 async function test(conf) {
   try {
     if (!conf.model) throw new AiError("Chưa chọn model OpenAI.", "other");
-    const r = await client(conf).chat.completions.create(
-      { model: conf.model, messages: [{ role: "user", content: "Trả lời đúng một từ: OK" }] },
-      { timeout: 20000, maxRetries: 0 },
-    );
-    return { model: r.model, reply: String(r.choices?.[0]?.message?.content || "").trim().slice(0, 50) };
+    const params = { model: conf.model, input: "Trả lời đúng một từ: OK", store: false };
+    if (conf.effort) params.reasoning = { effort: conf.effort };
+    const r = await client(conf).responses.create(params, { timeout: 30000, maxRetries: 0 });
+    return { model: r.model, reply: String(r.output_text || "").trim().slice(0, 50) };
   } catch (err) {
     throw translate(err);
   }
@@ -129,7 +142,7 @@ async function listModels(conf) {
     for await (const m of client(conf).models.list({}, { timeout: 15000 })) out.push(m);
     return out
       .filter((m) => /^(gpt-|o\d|chatgpt-)/i.test(m.id))
-      .filter((m) => !/(audio|realtime|tts|transcribe|image|embedding|search|instruct|moderation|codex)/i.test(m.id))
+      .filter((m) => !/(audio|realtime|tts|transcribe|image|embedding|search|instruct|moderation)/i.test(m.id))
       .sort((a, b) => (b.created || 0) - (a.created || 0))
       .map((m) => m.id);
   } catch (err) {
@@ -139,4 +152,4 @@ async function listModels(conf) {
 
 const resetClient = () => (cached = { key: null, client: null });
 
-module.exports = { run, test, listModels, resetClient };
+module.exports = { run, test, listModels, resetClient, EFFORTS };

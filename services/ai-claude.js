@@ -78,6 +78,8 @@ async function run({ conf, history, send, ctx, signal }) {
         params.fallbacks = "default";
       }
       const stream = c.beta.messages.stream(params, { signal });
+      let started = false;
+      stream.on("streamEvent", () => (started = true));
       stream.on("text", (d) => send({ t: "text", d }));
       stream.on("contentBlock", (b) => {
         if (b.type === "fallback") send({ t: "note", d: "Claude đã tự chuyển sang model dự phòng." });
@@ -90,7 +92,9 @@ async function run({ conf, history, send, ctx, signal }) {
       } catch (err) {
         if (signal.aborted) throw err;
         // Lỗi API -> báo; lỗi đọc input công cụ / rớt mạng giữa chừng -> gửi lại lượt này (tối đa 2 lần)
-        if (err instanceof Anthropic.APIError || retries++ >= 2) throw err;
+        // Thiếu key / sai cấu hình: báo ngay để chuyển bên, không thử lại
+        // Chỉ thử lại khi luồng đã chạy rồi bị đứt; lỗi ngay từ đầu (thiếu key, cấu hình...) thì báo luôn để chuyển bên
+        if (!started || err instanceof Anthropic.APIError || /api.?key|credential|auth/i.test(String(err?.message)) || retries++ >= 2) throw err;
         send({ t: "note", d: "Mất kết nối giữa chừng, đang thử lại..." });
         continue;
       }
