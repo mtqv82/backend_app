@@ -167,7 +167,7 @@ exports.test = async (req, res) => {
       max_tokens: 1024,
       output_config: { effort: "low" },
       messages: [{ role: "user", content: "Trả lời đúng một từ: OK" }],
-    });
+    }, { timeout: 20000, maxRetries: 0 });
     const text = msg.content.filter((b) => b.type === "text").map((b) => b.text).join("").trim();
     res.json({ ok: true, model: msg.model, reply: text.slice(0, 50) });
   } catch (err) {
