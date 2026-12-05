@@ -61,9 +61,15 @@ const defaultLabel = (name) => TOOL_LABELS[name] || name;
 async function run({ conf, history, send, ctx, signal, system = SYSTEM, tools = TOOLS, exec = runTool, labelOf = defaultLabel, maxRounds = MAX_ROUNDS }) {
   const c = client(conf);
   const model = conf.model || MODELS[0];
-  const messages = history.map((m, i) =>
-    i === history.length - 1 ? { role: "user", content: [{ type: "text", text: todayText() }, { type: "text", text: m.content }] } : m,
-  );
+  // Câu hỏi có ảnh gửi kèm (m.images = [{ media_type, data }]): ảnh đặt trước chữ
+  const messages = history.map((m, i) => {
+    const last = i === history.length - 1;
+    if (m.role !== "user" || (!last && !m.images?.length)) return { role: m.role, content: m.content };
+    const content = last ? [{ type: "text", text: todayText() }] : [];
+    for (const img of m.images || []) content.push({ type: "image", source: { type: "base64", media_type: img.media_type, data: img.data } });
+    content.push({ type: "text", text: m.content });
+    return { role: "user", content };
+  });
   const u = { uncached: 0, cache_write: 0, cache_read: 0, output: 0 };
   let retries = 0;
   try {

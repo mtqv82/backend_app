@@ -108,9 +108,18 @@ async function streamOnce(c, params, send, signal) {
 async function run({ conf, history, send, ctx, signal, system = SYSTEM, tools = TOOLS, exec = runTool, labelOf = defaultLabel, maxRounds = MAX_ROUNDS }) {
   if (!conf.model) throw new AiError("Chưa chọn model OpenAI trong Cài đặt AI.", "other");
   const c = client(conf);
-  const input = history.map((m, i) =>
-    i === history.length - 1 ? { role: "user", content: `${todayText()}\n${m.content}` } : { role: m.role, content: m.content },
-  );
+  // Câu hỏi có ảnh gửi kèm (m.images = [{ media_type, data }]) -> input_text + input_image
+  const input = history.map((m, i) => {
+    const text = i === history.length - 1 ? `${todayText()}\n${m.content}` : m.content;
+    if (m.role !== "user" || !m.images?.length) return { role: m.role, content: text };
+    return {
+      role: "user",
+      content: [
+        { type: "input_text", text },
+        ...m.images.map((img) => ({ type: "input_image", image_url: `data:${img.media_type};base64,${img.data}`, detail: "auto" })),
+      ],
+    };
+  });
   const base = {
     model: conf.model,
     instructions: system,

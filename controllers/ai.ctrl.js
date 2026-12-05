@@ -11,6 +11,9 @@ const path = require("path");
 const db = require("../config/db");
 const claude = require("../services/ai-claude");
 const openai = require("../services/ai-openai");
+const images = require("../services/ai-images");
+const fb = require("../services/facebook");
+const { SYSTEM } = require("../services/ai-prompt");
 
 const CONFIG_PATH = path.join(__dirname, "..", "..", "lan-config.json");
 const PROVIDERS = { claude, openai };
@@ -30,6 +33,9 @@ function aiConf() {
     mask_customers: raw.mask_customers !== false,
     claude: { model: "claude-opus-5-5", effort: "medium", balance_usd: 0, spent_usd: 0, ...legacy, ...(raw.claude || {}) },
     openai: { model: "", effort: "", price_in: 0, price_out: 0, balance_usd: 0, spent_usd: 0, ...(raw.openai || {}) },
+    // Fanpage + mẫu bài đăng (controllers/ai-post.ctrl.js). Phải trả về ở đây để lưu cài đặt AI không làm mất.
+    facebook: raw.facebook && typeof raw.facebook === "object" ? raw.facebook : {},
+    fb_template: typeof raw.fb_template === "string" ? raw.fb_template : "",
   };
 }
 function saveAiConf(conf) {
@@ -148,13 +154,18 @@ exports.models = async (req, res) => {
 };
 
 // ---------- Chat (stream) ----------
-// Lịch sử từ trình duyệt: chỉ nhận lời thoại dạng chữ, bắt đầu bằng user, xen kẽ user/assistant
+// Lịch sử từ trình duyệt: lời thoại dạng chữ (+ tên ảnh gửi kèm của câu hỏi), bắt đầu bằng user, xen kẽ user/assistant
 function cleanHistory(raw) {
   if (!Array.isArray(raw)) return null;
   const msgs = raw
     .filter((m) => m && (m.role === "user" || m.role === "assistant") && typeof m.content === "string" && m.content.trim())
     .slice(-MAX_HISTORY)
-    .map((m) => ({ role: m.role, content: m.content.slice(0, 20000) }));
+    .map((m) => {
+      const out = { role: m.role, content: m.content.slice(0, 20000) };
+      const imgs = m.role === "user" && Array.isArray(m.images) ? m.images.filter(images.validName).slice(0, images.MAX_FILES) : [];
+      if (imgs.length) out.images = imgs;
+      return out;
+    });
   const out = [];
   for (const m of msgs) {
     if (!out.length && m.role !== "user") continue;
@@ -248,7 +259,10 @@ async function streamAnswer(req, res, opts) {
 exports.chat = async (req, res) => {
   const history = cleanHistory(req.body?.messages);
   if (!history) return res.status(400).json({ error: "Thiếu câu hỏi." });
-  return streamAnswer(req, res, { history });
+  await images.attach(history); // tên ảnh -> dữ liệu ảnh cho AI xem
+  // Lời dặn chung + cách viết bài Facebook theo mẫu của cửa hàng
+  const system = `${SYSTEM}\n\n${fb.fbPrompt(aiConf().fb_template)}`;
+  return streamAnswer(req, res, { history, system });
 };
 
 /** Tóm tắt cấu hình AI cho mục khác (không lộ key) */
@@ -261,3 +275,5 @@ function aiSummary() {
 
 exports.streamAnswer = streamAnswer;
 exports.aiSummary = aiSummary;
+exports.aiConf = aiConf;
+exports.saveAiConf = saveAiConf;

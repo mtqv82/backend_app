@@ -41,6 +41,7 @@ app.use(cors());
 // Nhập Excel gửi cả file trong 1 lần (vài trăm dòng đã quá mức mặc định 100kb)
 app.use("/api/products/import", express.json({ limit: "20mb" }));
 app.use("/api/ai/chat", express.json({ limit: "2mb" }));
+app.use("/api/ai/fb", express.json({ limit: "1mb" })); // bài đăng Facebook dài (tối đa 60.000 ký tự tiếng Việt)
 app.use(express.json());
 
 // Trang quản lý (index.html) chỉ mở được ngay trên máy chủ (127.0.0.1).
