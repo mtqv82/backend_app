@@ -356,6 +356,24 @@ const SCHEMA = [
       key("idx_q_phone", "customer_phone"),
     ],
   },
+  {
+    table: "news_analyses",
+    about: "Tin tức & Phân tích: kết quả phân tích link / bản tin thị trường / so giá (controllers/news.ctrl.js)",
+    columns: [
+      ID,
+      col("kind", "VARCHAR(10) NOT NULL COMMENT 'link = phân tích link, brief = bản tin thị trường, price = so giá'"),
+      col("title", "VARCHAR(255) NOT NULL DEFAULT ''"),
+      col("input", "LONGTEXT NOT NULL COMMENT 'JSON yêu cầu'"),
+      col("messages", "LONGTEXT NOT NULL COMMENT 'JSON hội thoại [{role, content}]'"),
+      col("has_cost", "TINYINT(1) NOT NULL DEFAULT 0 COMMENT '1 = kết quả có giá vốn (làm mờ khi đang ẩn giá vốn)'"),
+      col("provider", "VARCHAR(20) NULL"),
+      col("model", "VARCHAR(80) NULL"),
+      col("cost_usd", "DECIMAL(10,4) NOT NULL DEFAULT 0"),
+      col("created_at", "DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP"),
+      col("updated_at", "DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP"),
+    ],
+    indexes: [key("idx_news_kind", ["kind", "created_at"]), key("idx_news_updated", "updated_at")],
+  },
 ];
 
 // Cột cũ code không dùng nữa nhưng có dữ liệu cần giữ: gộp sang cột mới trước khi xóa.

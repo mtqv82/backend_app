@@ -52,8 +52,13 @@ function costOf(model, u) {
   return (u.uncached * pin + u.cache_write * pin * 1.25 + u.cache_read * pcache + u.output * pout) / 1e6;
 }
 
-/** history: [{role, content: string}] -> { usage, model, cost } */
-async function run({ conf, history, send, ctx, signal }) {
+const defaultLabel = (name) => TOOL_LABELS[name] || name;
+
+/**
+ * history: [{role, content: string}] -> { usage, model, cost }
+ * system / tools / exec / labelOf / maxRounds: mặc định là Trợ lý AI (dữ liệu cửa hàng); mục khác (Tin tức) truyền bộ riêng.
+ */
+async function run({ conf, history, send, ctx, signal, system = SYSTEM, tools = TOOLS, exec = runTool, labelOf = defaultLabel, maxRounds = MAX_ROUNDS }) {
   const c = client(conf);
   const model = conf.model || MODELS[0];
   const messages = history.map((m, i) =>
@@ -62,15 +67,15 @@ async function run({ conf, history, send, ctx, signal }) {
   const u = { uncached: 0, cache_write: 0, cache_read: 0, output: 0 };
   let retries = 0;
   try {
-    for (let round = 0; round < MAX_ROUNDS; round++) {
+    for (let round = 0; round < maxRounds; round++) {
       const params = {
         model,
         max_tokens: 64000,
-        system: SYSTEM,
+        system,
         cache_control: { type: "ephemeral" },
         thinking: { type: "adaptive" },
         output_config: { effort: conf.effort || "medium" },
-        tools: TOOLS,
+        tools,
         messages,
       };
       if (FALLBACK_MODELS.has(model)) {
@@ -120,16 +125,16 @@ async function run({ conf, history, send, ctx, signal }) {
       messages.push({ role: "assistant", content: echoContent(message.content) });
       const results = await Promise.all(
         toolUses.map(async (tu) => {
-          send({ t: "tool", label: TOOL_LABELS[tu.name] || tu.name });
+          send({ t: "tool", label: labelOf(tu.name, tu.input) });
           try {
-            return { type: "tool_result", tool_use_id: tu.id, content: await runTool(tu.name, tu.input, ctx) };
+            return { type: "tool_result", tool_use_id: tu.id, content: await exec(tu.name, tu.input, ctx) };
           } catch (e) {
             return { type: "tool_result", tool_use_id: tu.id, is_error: true, content: `Lỗi: ${e.message}` };
           }
         }),
       );
       messages.push({ role: "user", content: results });
-      if (round === MAX_ROUNDS - 1) send({ t: "note", d: "Đã tra cứu quá nhiều bước, dừng lại." });
+      if (round === maxRounds - 1) send({ t: "note", d: "Đã tra cứu quá nhiều bước, dừng lại." });
     }
   } catch (err) {
     if (signal.aborted) throw err;

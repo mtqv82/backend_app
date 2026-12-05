@@ -5,13 +5,16 @@ const OpenAI = require("openai").default || require("openai");
 const { TOOLS, TOOL_LABELS, runTool } = require("./ai-tools");
 const { SYSTEM, todayText, AiError, MAX_ROUNDS } = require("./ai-prompt");
 
-const RESP_TOOLS = TOOLS.map((t) => ({
-  type: "function",
-  name: t.name,
-  description: t.description,
-  parameters: t.input_schema,
-  strict: false,
-}));
+const toResp = (tools) =>
+  tools.map((t) => ({
+    type: "function",
+    name: t.name,
+    description: t.description,
+    parameters: t.input_schema,
+    strict: false,
+  }));
+const RESP_TOOLS = toResp(TOOLS);
+const defaultLabel = (name) => TOOL_LABELS[name] || name;
 const EFFORTS = ["", "none", "low", "medium", "high"]; // "" = để model tự chọn (không gửi)
 
 let cached = { key: null, client: null };
@@ -38,6 +41,40 @@ function translate(err) {
   if (err instanceof OpenAI.APIConnectionError) return new AiError("Không kết nối được tới OpenAI (kiểm tra Internet của máy chủ).", "network");
   if (err instanceof OpenAI.APIError) return new AiError("Lỗi OpenAI: " + String(err.message || "").slice(0, 240), "other");
   return new AiError("Lỗi OpenAI: " + String(err?.message || err).slice(0, 240), "other");
+}
+
+// Model không nhận 1 số tham số: vd gpt-4.1 / gpt-4o không có "mức suy nghĩ" (reasoning.effort), model cũ không nhận "none",
+// model không suy nghĩ không nhận include reasoning.encrypted_content. OpenAI trả 400 ngay (không tính tiền)
+// -> bỏ đúng tham số đó, gửi lại; nhớ theo model + mức suy nghĩ (đến khi tắt server) để lần sau không bị từ chối nữa.
+const unsupported = new Map(); // "model|effort" -> Set("reasoning" | "include")
+const DROP_NOTE = {
+  reasoning: "Model này không dùng được mức suy nghĩ đã chọn nên đã bỏ qua (đổi trong Cài đặt AI).",
+  include: null,
+};
+function rejectedParam(err) {
+  if (!(err instanceof OpenAI.BadRequestError)) return null;
+  const p = String(err.param || "");
+  const m = String(err.message || "");
+  if (/^reasoning/.test(p) || /'reasoning(\.effort)?'/.test(m)) return "reasoning";
+  if (/^include/.test(p) || /encrypted_content|'include'/.test(m)) return "include";
+  return null;
+}
+/** fn(params); bị từ chối vì tham số không hỗ trợ thì xóa tham số đó khỏi params (dùng tiếp cho các vòng sau) và gọi lại */
+async function withSupported(conf, params, fn, onDrop) {
+  const key = `${conf.model}|${conf.effort || ""}`;
+  for (const k of unsupported.get(key) || []) delete params[k];
+  for (let i = 0; ; i++) {
+    try {
+      return await fn(params);
+    } catch (err) {
+      const k = rejectedParam(err);
+      if (!k || !(k in params) || i >= 2) throw err;
+      delete params[k];
+      if (!unsupported.has(key)) unsupported.set(key, new Set());
+      unsupported.get(key).add(k);
+      if (onDrop && DROP_NOTE[k]) onDrop(DROP_NOTE[k]);
+    }
+  }
 }
 
 const costOf = (conf, input, output) => (input * (Number(conf.price_in) || 0) + output * (Number(conf.price_out) || 0)) / 1e6;
@@ -67,7 +104,8 @@ async function streamOnce(c, params, send, signal) {
   return final;
 }
 
-async function run({ conf, history, send, ctx, signal }) {
+// system / tools / exec / labelOf / maxRounds: như ai-claude.js (mặc định = Trợ lý AI)
+async function run({ conf, history, send, ctx, signal, system = SYSTEM, tools = TOOLS, exec = runTool, labelOf = defaultLabel, maxRounds = MAX_ROUNDS }) {
   if (!conf.model) throw new AiError("Chưa chọn model OpenAI trong Cài đặt AI.", "other");
   const c = client(conf);
   const input = history.map((m, i) =>
@@ -75,16 +113,16 @@ async function run({ conf, history, send, ctx, signal }) {
   );
   const base = {
     model: conf.model,
-    instructions: SYSTEM,
-    tools: RESP_TOOLS,
+    instructions: system,
+    tools: tools === TOOLS ? RESP_TOOLS : toResp(tools),
     store: false,
     include: ["reasoning.encrypted_content"],
   };
   if (conf.effort) base.reasoning = { effort: conf.effort };
   const u = { input: 0, output: 0 };
   try {
-    for (let round = 0; round < MAX_ROUNDS; round++) {
-      const resp = await streamOnce(c, { ...base, input }, send, signal);
+    for (let round = 0; round < maxRounds; round++) {
+      const resp = await withSupported(conf, base, (params) => streamOnce(c, { ...params, input }, send, signal), (d) => send({ t: "note", d }));
       u.input += resp.usage?.input_tokens || 0;
       u.output += resp.usage?.output_tokens || 0;
 
@@ -103,10 +141,14 @@ async function run({ conf, history, send, ctx, signal }) {
       input.push(...output);
       const results = await Promise.all(
         calls.map(async (call) => {
-          send({ t: "tool", label: TOOL_LABELS[call.name] || call.name });
+          let args = {};
+          try {
+            args = call.arguments ? JSON.parse(call.arguments) : {};
+          } catch {}
+          send({ t: "tool", label: labelOf(call.name, args) });
           let out;
           try {
-            out = await runTool(call.name, call.arguments ? JSON.parse(call.arguments) : {}, ctx);
+            out = await exec(call.name, call.arguments ? JSON.parse(call.arguments) : {}, ctx);
           } catch (e) {
             out = `Lỗi: ${e.message}`;
           }
@@ -114,7 +156,7 @@ async function run({ conf, history, send, ctx, signal }) {
         }),
       );
       input.push(...results);
-      if (round === MAX_ROUNDS - 1) send({ t: "note", d: "Đã tra cứu quá nhiều bước, dừng lại." });
+      if (round === maxRounds - 1) send({ t: "note", d: "Đã tra cứu quá nhiều bước, dừng lại." });
     }
   } catch (err) {
     if (signal.aborted) throw err;
@@ -128,8 +170,10 @@ async function test(conf) {
     if (!conf.model) throw new AiError("Chưa chọn model OpenAI.", "other");
     const params = { model: conf.model, input: "Trả lời đúng một từ: OK", store: false };
     if (conf.effort) params.reasoning = { effort: conf.effort };
-    const r = await client(conf).responses.create(params, { timeout: 30000, maxRetries: 0 });
-    return { model: r.model, reply: String(r.output_text || "").trim().slice(0, 50) };
+    let note = null;
+    const r = await withSupported(conf, params, (p) => client(conf).responses.create(p, { timeout: 30000, maxRetries: 0 }), (d) => (note = d));
+    if (conf.effort && !params.reasoning) note = DROP_NOTE.reasoning; // đã biết từ trước
+    return { model: r.model, reply: String(r.output_text || "").trim().slice(0, 50), ...(note ? { note } : {}) };
   } catch (err) {
     throw translate(err);
   }
@@ -152,4 +196,4 @@ async function listModels(conf) {
 
 const resetClient = () => (cached = { key: null, client: null });
 
-module.exports = { run, test, listModels, resetClient, EFFORTS };
+module.exports = { run, test, listModels, resetClient, EFFORTS, _unsupported: unsupported };

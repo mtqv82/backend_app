@@ -175,16 +175,19 @@ function addSpent(provider, cost) {
   }
 }
 
-exports.chat = async (req, res) => {
-  const history = cleanHistory(req.body?.messages);
-  if (!history) return res.status(400).json({ error: "Thiếu câu hỏi." });
-
+/**
+ * Chạy AI (bên chính; lỗi / hết tiền / quá tải thì tự chuyển bên kia) và stream về trình duyệt (text/event-stream).
+ * Dùng chung cho Trợ lý AI (chat) và mục Tin tức & Phân tích.
+ * opts: { history, system?, tools?, exec?, labelOf?, maxRounds?, ctx?,
+ *         onDone?({ provider, model, text, usage, cost }) -> object gửi kèm sự kiện "done" (vd { id } vừa lưu) }
+ */
+async function streamAnswer(req, res, opts) {
+  const { history, onDone, ctx: extraCtx, ...runOpts } = opts;
   const conf = aiConf();
   const other = conf.primary === "claude" ? "openai" : "claude";
   // Bên chính chưa có key mà bên kia có: dùng thẳng bên kia, không báo "chuyển bên" mỗi câu
   const order = !hasKey(conf.primary, conf) && hasKey(other, conf) ? [other] : [conf.primary];
   if (conf.failover && order[0] === conf.primary && hasKey(other, conf)) order.push(other);
-  const ctx = { mask: conf.mask_customers };
 
   res.writeHead(200, {
     "Content-Type": "text/event-stream; charset=utf-8",
@@ -193,9 +196,12 @@ exports.chat = async (req, res) => {
     "X-Accel-Buffering": "no",
   });
   const ctrl = new AbortController();
+  const ctx = { mask: conf.mask_customers, ...(extraCtx || {}), signal: ctrl.signal };
   let wrote = false;
+  let answer = ""; // toàn bộ chữ trả lời (để lưu lại)
   const send = (obj) => {
     if (obj.t === "text" || obj.t === "tool") wrote = true;
+    if (obj.t === "text") answer += obj.d;
     if (!ctrl.signal.aborted) res.write(`data: ${JSON.stringify(obj)}\n\n`);
   };
   res.on("close", () => ctrl.abort());
@@ -211,13 +217,22 @@ exports.chat = async (req, res) => {
       // Bỏ phần trả lời dở của bên trước, chạy lại cả câu ở bên này
       if (wrote) send({ t: "reset" });
       wrote = false;
+      answer = "";
       send({ t: "switch", provider: p, d: `${errors[errors.length - 1]} → chuyển sang ${NAMES[p]}.` });
     }
     try {
-      const r = await PROVIDERS[p].run({ conf: conf[p], history, send, ctx, signal: ctrl.signal });
+      const r = await PROVIDERS[p].run({ conf: conf[p], history, send, ctx, signal: ctrl.signal, ...runOpts });
       addSpent(p, r.cost);
       const bal = balanceInfo(aiConf()[p]);
-      send({ t: "done", provider: p, model: r.model, usage: r.usage, cost: r.cost, remaining_pct: bal.remaining_pct });
+      let extra = {};
+      if (onDone) {
+        try {
+          extra = (await onDone({ provider: p, model: r.model, text: answer, usage: r.usage, cost: r.cost })) || {};
+        } catch (err) {
+          send({ t: "note", d: "Không lưu được kết quả: " + err.message });
+        }
+      }
+      send({ t: "done", provider: p, model: r.model, usage: r.usage, cost: r.cost, remaining_pct: bal.remaining_pct, ...extra });
       return res.end();
     } catch (err) {
       if (ctrl.signal.aborted) return;
@@ -225,7 +240,24 @@ exports.chat = async (req, res) => {
       // Câu bị từ chối vì nội dung: bên kia thường cũng vậy nhưng vẫn thử (nếu có)
     }
   }
-  const hint = !hasKey("claude", conf) && !hasKey("openai", conf) ? " Bấm ⚙ để nhập API key." : "";
+  const hint = !hasKey("claude", conf) && !hasKey("openai", conf) ? " Vào Trợ lý AI → API key & cài đặt để nhập key." : "";
   send({ t: "error", msg: errors.join(" | ") + hint });
   res.end();
+}
+
+exports.chat = async (req, res) => {
+  const history = cleanHistory(req.body?.messages);
+  if (!history) return res.status(400).json({ error: "Thiếu câu hỏi." });
+  return streamAnswer(req, res, { history });
 };
+
+/** Tóm tắt cấu hình AI cho mục khác (không lộ key) */
+function aiSummary() {
+  const c = aiConf();
+  const other = c.primary === "claude" ? "openai" : "claude";
+  const use = !hasKey(c.primary, c) && hasKey(other, c) ? other : c.primary;
+  return { ready: hasKey("claude", c) || hasKey("openai", c), provider: use, model: c[use].model || "" };
+}
+
+exports.streamAnswer = streamAnswer;
+exports.aiSummary = aiSummary;

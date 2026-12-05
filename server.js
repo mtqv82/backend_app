@@ -27,7 +27,9 @@ const debtRoutes = require("./routes/debt.routes");
 const dashboardRoutes = require("./routes/dashboard.routes");
 const quotationRoutes = require("./routes/quotation.routes");
 const appLockRoutes = require("./routes/app-lock.routes");
+const costLockRoutes = require("./routes/cost-lock.routes");
 const aiRoutes = require("./routes/ai.routes");
+const newsRoutes = require("./routes/news.routes");
 
 const app = express();
 const server = http.createServer(app);
@@ -122,7 +124,9 @@ app.use("/api/debts", debtRoutes);
 app.use("/api/dashboard", dashboardRoutes);
 app.use("/api/quotations", quotationRoutes);
 app.use("/api/app-lock", appLockRoutes);
+app.use("/api/cost-lock", costLockRoutes);
 app.use("/api/ai", aiRoutes);
+app.use("/api/news", newsRoutes);
 io.on("connection", (socket) => {
   console.log(`[Socket] Thiết bị kết nối: ${socket.id}`);
   socket.on("disconnect", () =>
