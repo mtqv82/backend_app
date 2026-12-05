@@ -6,6 +6,7 @@ const ai = require("../controllers/ai.ctrl");
 router.get("/config", ai.getConfig);
 router.put("/config", ai.saveConfig);
 router.post("/test", ai.test);
+router.get("/models", ai.models);
 router.post("/chat", ai.chat);
 
 module.exports = router;
