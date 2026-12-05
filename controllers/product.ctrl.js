@@ -431,6 +431,22 @@ exports.importExcel = async (req, res) => {
     let updated = 0;
     const skippedSerials = [];
 
+    // Loại / hãng gõ khác hoa thường, có / không dấu ("Ram", "asus") -> dùng đúng tên đang có ("RAM", "ASUS").
+    // Ghi lệch tên thì danh mục chỉ có "RAM" mà sản phẩm lại là "Ram" (Báo giá từng không nhận ra món đó).
+    const nameKey = (s) => String(s).normalize("NFD").replace(/[̀-ͯ]/g, "").replace(/đ/gi, "d").toLowerCase().replace(/\s+/g, " ").trim();
+    const knownNames = async (table) => {
+      const [list] = await conn.query(`SELECT name FROM ${table}`);
+      return new Map(list.filter((r) => r.name).map((r) => [nameKey(r.name), r.name]));
+    };
+    const knownCats = await knownNames("categories");
+    const knownBrands = await knownNames("brands");
+    const sameAs = (known, value) => {
+      if (!value) return value;
+      const k = nameKey(value);
+      if (!known.has(k)) known.set(k, value); // loại / hãng mới: các dòng sau gõ khác hoa thường cũng dùng chung 1 tên
+      return known.get(k);
+    };
+
     for (const p of rows) {
       // SKU do app tự sinh mà lỡ trùng -> đổi SKU khác, KHÔNG được đè lên sản phẩm có sẵn.
       // SKU do người dùng tự ghi trong Excel -> nếu đã có thì nhập thêm vào sản phẩm đó (cố ý).
@@ -448,7 +464,8 @@ exports.importExcel = async (req, res) => {
       if (prev) p.sku = prev.sku; // gõ "tst-001" vẫn ghi thẻ kho / S/N theo đúng mã "TST-001"
       const supplierId = p.supplier ? await findOrCreateSupplier(conn, p.supplier) : null;
       const qty = p.serials.length ? 0 : p.stock ?? 0; // có S/N thì cộng theo số S/N thêm được (bên dưới)
-      let { category, brand } = p;
+      let category = sameAs(knownCats, p.category);
+      let brand = sameAs(knownBrands, p.brand);
 
       if (prev) {
         await conn.query(
@@ -465,8 +482,8 @@ exports.importExcel = async (req, res) => {
         );
         updated++;
       } else {
-        category = category || "Khác";
-        brand = brand || (await detectBrandFromDb(conn, p.name, category));
+        category = category || sameAs(knownCats, "Khác");
+        brand = sameAs(knownBrands, brand || (await detectBrandFromDb(conn, p.name, category)));
         const condition = p.condition || "Mới 100%";
         await conn.query(
           `INSERT INTO products (sku, name, category, brand, supplier_id, item_condition, stock, cost_price, dealer_price, retail_price, warranty, note)
