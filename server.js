@@ -27,6 +27,7 @@ const debtRoutes = require("./routes/debt.routes");
 const dashboardRoutes = require("./routes/dashboard.routes");
 const quotationRoutes = require("./routes/quotation.routes");
 const appLockRoutes = require("./routes/app-lock.routes");
+const aiRoutes = require("./routes/ai.routes");
 
 const app = express();
 const server = http.createServer(app);
@@ -37,6 +38,7 @@ app.set("io", io);
 app.use(cors());
 // Nhập Excel gửi cả file trong 1 lần (vài trăm dòng đã quá mức mặc định 100kb)
 app.use("/api/products/import", express.json({ limit: "20mb" }));
+app.use("/api/ai/chat", express.json({ limit: "2mb" }));
 app.use(express.json());
 
 // Trang quản lý (index.html) chỉ mở được ngay trên máy chủ (127.0.0.1).
@@ -120,6 +122,7 @@ app.use("/api/debts", debtRoutes);
 app.use("/api/dashboard", dashboardRoutes);
 app.use("/api/quotations", quotationRoutes);
 app.use("/api/app-lock", appLockRoutes);
+app.use("/api/ai", aiRoutes);
 io.on("connection", (socket) => {
   console.log(`[Socket] Thiết bị kết nối: ${socket.id}`);
   socket.on("disconnect", () =>
