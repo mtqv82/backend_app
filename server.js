@@ -31,6 +31,7 @@ const costLockRoutes = require("./routes/cost-lock.routes");
 const aiRoutes = require("./routes/ai.routes");
 const newsRoutes = require("./routes/news.routes");
 const backupRoutes = require("./routes/backup.routes");
+const videoRoutes = require("./routes/video.routes");
 
 const app = express();
 const server = http.createServer(app);
@@ -130,6 +131,7 @@ app.use("/api/cost-lock", costLockRoutes);
 app.use("/api/ai", aiRoutes);
 app.use("/api/news", newsRoutes);
 app.use("/api/backup", backupRoutes);
+app.use("/api/video", videoRoutes);
 io.on("connection", (socket) => {
   console.log(`[Socket] Thiết bị kết nối: ${socket.id}`);
   socket.on("disconnect", () =>

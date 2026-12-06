@@ -51,7 +51,7 @@ npm pkg set name=quocvuong-pc-manager main=main.js
 npm pkg delete scripts.test
 
 # Thư viện máy chủ
-npm install express@4 cors@2 multer@2 mysql2@3 socket.io@4 @anthropic-ai/sdk@1 openai@7
+npm install express@4 cors@2 multer@2 mysql2@3 socket.io@4 @anthropic-ai/sdk@1 openai@7 ffmpeg-static@5
 
 # Electron (cửa sổ phần mềm) và electron-builder (đóng gói .exe)
 npm install -D electron@45 electron-builder@24

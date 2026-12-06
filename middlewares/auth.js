@@ -97,8 +97,12 @@ function mobileLogin(req, res) {
 }
 
 /** Mount tại /api (sau route đăng nhập). */
+// Thẻ <video>/<img>/link tải không gửi được header -> riêng xem/tải file video nhận mã qua ?qv_auth=
+const MEDIA_GET = /^\/video\/(file|preview|thumb)\//;
+
 function requireApiAuth(req, res, next) {
-  const role = resolveRole(req.socket.remoteAddress, req.get(HEADER));
+  const cred = req.get(HEADER) || (req.method === "GET" && MEDIA_GET.test(req.path) ? String(req.query.qv_auth || "") : "");
+  const role = resolveRole(req.socket.remoteAddress, cred);
   if (role === "pc") return next();
   if (role === "mobile" && mobileAllowed(req.method, req.path)) return next();
   return res
