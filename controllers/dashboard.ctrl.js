@@ -7,7 +7,10 @@
 // vẫn bằng 0 thì đếm vào noCostItems để giao diện cảnh báo lãi có thể cao hơn thực tế.
 const db = require("../config/db");
 
-const COST = "COALESCE(NULLIF(d.cost_price, 0), p.cost_price, 0)";
+// Dịch vụ: chi phí ghi trên dòng hóa đơn (không lấy giá vốn sản phẩm trùng mã)
+const COST = "CASE WHEN d.is_service = 1 THEN d.cost_price ELSE COALESCE(NULLIF(d.cost_price, 0), p.cost_price, 0) END";
+// Dòng hàng chưa ghi giá vốn (lãi đang tính cao hơn thực tế). Dịch vụ (is_service) chi phí 0 là bình thường.
+const NO_COST = `(d.is_service = 0 AND ${COST} = 0 AND d.price > 0)`;
 const SOLD = "(d.qty - d.returned_qty)";
 const DETAIL_FROM = `FROM invoice_details d
   JOIN invoices i ON i.id = d.invoice_id
@@ -70,7 +73,7 @@ async function summary(b) {
     ),
     one(
       `SELECT COALESCE(SUM(${SOLD} * ${COST}), 0) cogs, COALESCE(SUM(${SOLD}), 0) items,
-              COALESCE(SUM(CASE WHEN ${COST} = 0 AND d.price > 0 THEN ${SOLD} ELSE 0 END), 0) no_cost
+              COALESCE(SUM(CASE WHEN ${NO_COST} THEN ${SOLD} ELSE 0 END), 0) no_cost
        ${DETAIL_FROM}`,
       b,
     ),
@@ -129,7 +132,8 @@ async function series(from, to, b) {
 /** Doanh số theo loại hàng (theo giá bán từng món, chưa trừ chiết khấu cả hóa đơn) */
 async function categories(b) {
   const list = await rows(
-    `SELECT COALESCE(NULLIF(TRIM(p.category), ''), 'Khác') cat, SUM(${SOLD} * d.price) amount, SUM(${SOLD}) sold
+    `SELECT CASE WHEN d.is_service = 1 THEN 'Dịch vụ' ELSE COALESCE(NULLIF(TRIM(p.category), ''), 'Khác') END cat,
+            SUM(${SOLD} * d.price) amount, SUM(${SOLD}) sold
      ${DETAIL_FROM}
      GROUP BY cat HAVING sold > 0 ORDER BY amount DESC, sold DESC`,
     b,
@@ -141,7 +145,7 @@ async function topProducts(b) {
   const list = await rows(
     `SELECT d.product_sku sku, MAX(d.product_name) pname, SUM(${SOLD}) sold,
             SUM(${SOLD} * d.price) amount, SUM(${SOLD} * (d.price - ${COST})) gross,
-            SUM(CASE WHEN ${COST} = 0 AND d.price > 0 THEN ${SOLD} ELSE 0 END) no_cost
+            SUM(CASE WHEN ${NO_COST} THEN ${SOLD} ELSE 0 END) no_cost
      ${DETAIL_FROM}
      GROUP BY d.product_sku HAVING sold > 0 ORDER BY amount DESC, sold DESC LIMIT 8`,
     b,

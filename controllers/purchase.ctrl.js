@@ -1,5 +1,6 @@
 const db = require("../config/db");
 const { logMovement } = require("../services/stock");
+const cashbook = require("./cashbook.ctrl");
 const { detectBrandFromDb } = require("../services/brand");
 const { defaultWarranty } = require("../services/warranty-default");
 
@@ -225,8 +226,18 @@ exports.createPurchase = async (req, res) => {
     await conn.query("UPDATE purchase_orders SET total_amount = ?, paid_amount = ?, debt_amount = ? WHERE id = ?", [
       total, paid, total - paid, poId,
     ]);
+    // Sổ quỹ: tiền đã trả NCC / người bán (phần còn nợ chưa ra khỏi quỹ)
+    await cashbook.record(conn, type === "BUYBACK" ? "BUYBACK" : "PURCHASE", {
+      amount: paid,
+      method: body.payment_method,
+      partner: partnerName,
+      ref_type: "purchase",
+      ref_id: poId,
+      ref_code: code,
+    });
 
     await conn.commit();
+    if (paid > 0) cashbook.notify(req);
     res.json({ success: true, id: poId, code, total, paid, debt: total - paid, message: `Đã lưu phiếu ${code}` });
   } catch (err) {
     await conn.rollback();
@@ -267,7 +278,19 @@ exports.cancelPurchase = async (req, res) => {
       });
     }
     await conn.query("UPDATE purchase_orders SET status = 'CANCELLED', cancelled_at = NOW(), debt_amount = 0 WHERE id = ?", [po.id]);
+    // Sổ quỹ: tiền đã trả cho phiếu này coi như được trả lại (NCC / người bán hoàn lại)
+    const back = await cashbook.record(conn, "PURCHASE_CANCEL", {
+      amount: po.paid_amount,
+      method: po.payment_method,
+      partner: po.partner_name,
+      category: po.type === "BUYBACK" ? "Hủy phiếu thu mua" : "Hủy phiếu nhập",
+      note: `Hủy ${po.code}`,
+      ref_type: "purchase",
+      ref_id: po.id,
+      ref_code: po.code,
+    });
     await conn.commit();
+    if (back) cashbook.notify(req);
     res.json({ success: true, message: `Đã hủy phiếu ${po.code} và trừ lại tồn kho.` });
   } catch (err) {
     await conn.rollback();

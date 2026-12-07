@@ -7,6 +7,7 @@ Máy chủ API (Express + Socket.IO + MySQL) của phần mềm. Giao diện n�
 ```text
 QuocVuongPC_Desktop_LAN/
 ├── backend/          repo này (backend_app): máy chủ API, cổng 3456
+│   └── tests/        kiểm tra tự động: node backend/tests/run.js (mục 8)
 ├── src/              repo fontend_app: giao diện (index.html, mobile.html)
 ├── main.js           cửa sổ Electron, mở src/index.html
 ├── package.json      thư viện npm, lệnh chạy và đóng gói .exe
@@ -54,7 +55,7 @@ npm pkg delete scripts.test
 npm install express@4 cors@2 multer@2 mysql2@3 socket.io@4 @anthropic-ai/sdk@1 openai@7 ffmpeg-static@5
 
 # Electron (cửa sổ phần mềm) và electron-builder (đóng gói .exe)
-npm install -D electron@45 electron-builder@24
+npm install -D electron@45 electron-builder@26
 
 # Lệnh chạy: npm start, npm run server, npm run build-exe
 npm pkg set scripts.start="electron ." scripts.server="node backend/server.js" scripts.build-exe="electron-builder --win --x64"
@@ -75,7 +76,7 @@ Giữ nguyên số phiên bản (`@4`, `@45`...). Ví dụ `npm install express`
 | mysql2 | 3.x | kết nối MySQL |
 | socket.io | 4.x | cập nhật ngay giữa các máy |
 | electron (dev) | 45.x | cửa sổ phần mềm |
-| electron-builder (dev) | 24.x | đóng gói file .exe |
+| electron-builder (dev) | 26.x | đóng gói file .exe (chỉ dùng lúc đóng gói, không nằm trong phần mềm) |
 
 Thư viện giao diện có sẵn trong `src/vendor`, không cần cài: Chart.js 4.6.2, SheetJS xlsx 0.20.3, html5-qrcode, Font Awesome 6.4.0, Tailwind CSS (bản build sẵn).
 
@@ -176,8 +177,57 @@ Cài đặt > Sao lưu (`services/backup.js`, API `/api/backup`):
 - Cấu hình trong `lan-config.json`: `"backup": { "dir": "", "enabled": true, "time": "22:00" }` (`dir` rỗng = `backups/`).
 - Khôi phục tay (khi phần mềm không chạy được): `C:\xampp\mysql\bin\mysql.exe -u root quocvuong_pc < "<file>.sql"`; ảnh thì giải nén `anh_quocvuong.zip` vào `uploads/`.
 
+## Kiểm kê kho
+
+Trang Kiểm kê kho (`controllers/stock-count.ctrl.js`, API `/api/stock-counts`, bảng `stock_counts` + `stock_count_items`). Chỉ so sánh và báo cáo, **không sửa tồn kho**.
+
+- Lập phiếu: ghi lại số tồn trên app lúc đó theo loại hàng đã chọn (mặc định chỉ hàng có tồn), kèm mốc thẻ kho (`stock_movements`). Mã phiếu `KK-YYMMDD-NN`.
+- Nhập số thực tế: gõ trong app, hoặc Xuất Excel → điền cột "Thực tế" → Nhập Excel đã điền (mã có trên app mà chưa có trong phiếu thì thêm vào phiếu).
+- Bán / nhập sau lúc lấy số (theo thẻ kho) hiện "sau đó ±n" ở cột Trên app, để biết chỗ lệch có thể do bán trong lúc đếm. Phiếu lập từ trước mới đếm: menu … > Lấy lại số trên app.
+- Đã bù đơn: hàng thiếu vì đã xuất mà quên lên đơn (hoặc thừa vì quên phiếu nhập), sau đó làm đơn bù -> bấm "Đã bù đơn?" ở cột Lệch. Phần "sau đó" của dòng đó được tính vào số trên app (cùng chiều, không quá chỗ lệch), báo cáo ghi riêng mục "Đã bù đơn" (cột `settled`).
+- Chốt phiếu: mã chưa đếm coi là 0 hoặc để "chưa đếm". In / xuất Excel báo cáo lệch (giá trị lệch theo giá vốn chỉ có khi đang hiện giá vốn). Phiếu đã chốt mở lại được.
+
+## Sửa chữa & Dịch vụ
+
+Trang Sửa chữa & Dịch vụ (`controllers/service.ctrl.js` API `/api/services`, `controllers/repair.ctrl.js` API `/api/repairs`, bảng `services` + `repair_tickets`).
+
+- Danh sách dịch vụ (sửa máy, vệ sinh + tra keo, cài Win...): mã `DV-001`..., giá lẻ, giá thợ, chi phí (keo, vật tư... để tính lãi), bảo hành. Dịch vụ thôi làm thì bỏ tick "Đang làm" (hóa đơn cũ vẫn giữ tên + giá).
+- Bán ở Bán hàng, chung hóa đơn với linh kiện: chip "Dịch vụ" hoặc gõ tên / mã vào ô tìm; "Dịch vụ khác..." để tự nhập tên + giá (mã `DV-KHAC`). Dòng dịch vụ có `invoice_details.is_service = 1`: **không trừ kho**, không ghi thẻ kho, trả lại thì chỉ hoàn tiền.
+- Phiếu nhận máy: mã `SC-YYMMDD-NN`, khách, máy, serial, phụ kiện, tình trạng lúc nhận, lỗi khách báo, báo giá, hẹn trả, kỹ thuật. In biên nhận A5. Trạng thái: Đã nhận máy → Đang sửa → Sửa xong, chờ trả → Đã trả máy. Quá hẹn trả thì báo đỏ.
+- "Tính tiền & trả máy": mở Bán hàng điền sẵn khách + ghi chú, chọn dịch vụ / linh kiện đã thay rồi thanh toán; lưu hóa đơn thì phiếu tự chuyển "Đã trả máy" và gắn số hóa đơn (lỗi thì không lưu gì). Trả máy không sửa được thì "Trả máy không thu tiền".
+- Tab Doanh thu dịch vụ: doanh thu, lượt, lãi (đã trừ chi phí) theo khoảng ngày, theo từng dịch vụ và từng lần làm. Ở Tổng quan dịch vụ nằm trong nhóm "Dịch vụ".
+
+## Sổ quỹ thu chi
+
+Trang Sổ quỹ thu chi (`controllers/cashbook.ctrl.js`, API `/api/cashbook`, bảng `cash_entries` + `sales_returns`). 2 quỹ: **Tiền mặt** (két) và **Ngân hàng** (chuyển khoản, QR, thẻ, ví).
+
+- Mới dùng: sổ bắt đầu trống (hóa đơn cũ không ghi bù). Bấm **Kiểm quỹ** ở từng quỹ, nhập số tiền đang có làm số dư đầu. Về sau kiểm quỹ cuối ngày: đếm tiền thật, phần mềm ghi phần thừa / thiếu so với sổ.
+- Phần mềm tự ghi (nhãn "tự ghi"): bán hàng (số khách trả ngay; phần ghi nợ vào sổ lúc thu nợ), thu nợ khách, hoàn tiền trả hàng (ghi vào **ngày trả**), trả tiền nhập hàng / thu mua đồ cũ, hủy phiếu nhập. Quỹ theo hình thức thanh toán. Dòng tự ghi chỉ đổi được quỹ và ghi chú, muốn đổi số tiền thì sửa hóa đơn / phiếu gốc.
+- Phiếu thu / phiếu chi tự nhập (tiền điện, mặt bằng, lương...): mã `PT-YYMMDD-NN` / `PC-YYMMDD-NN` theo ngày phiếu, ghi được ngày cũ (không ghi ngày chưa tới). Tích "Tính vào lãi lỗ"; chủ góp vốn / rút tiền, vay thì tự bỏ tích.
+- Chuyển quỹ: nộp tiền mặt vào tài khoản hoặc rút về két (2 dòng, xóa thì xóa cả 2). Chuyển quỹ và kiểm quỹ không sửa được, sai thì xóa làm lại.
+- Lọc theo quỹ / thu chi, tìm không dấu (mã phiếu, người nộp / nhận, ghi chú, `#số hóa đơn`), xuất Excel đúng bộ lọc đang xem.
+- Tab Lãi lỗ: doanh thu hóa đơn lập trong kỳ − hàng khách trả lại (tính vào ngày trả, ngày bán giữ nguyên) − VAT − giá vốn = lãi gộp; − phiếu chi có tích + phiếu thu có tích = lãi ròng. Tiền nhập hàng không phải chi phí (đã vào giá vốn lúc bán). Hàng trả trước bản này vẫn đã trừ thẳng vào hóa đơn cũ.
+- Tổng quan (Dashboard) chưa đổi: vẫn trừ hàng trả vào ngày bán.
+
 ## 7. Đóng gói .exe
 
 ```bash
 npm run build-exe   # bộ cài (nsis) và bản chạy ngay (portable) trong dist_exe/
 ```
+
+## 8. Kiểm tra tự động
+
+Chạy ở thư mục gốc, **1 lệnh** sau mỗi lần sửa:
+
+```bash
+node backend/tests/run.js             # tất cả (máy chủ + giao diện Electron), khoảng 10 phút
+node backend/tests/run.js --backend   # chỉ phần máy chủ, khoảng 1-2 phút
+node backend/tests/run.js cashbook    # chỉ các bộ có tên chứa chữ này (cashbook, cashbook-ui)
+node backend/tests/run.js --list      # xem danh sách bộ test
+```
+
+- Cần XAMPP (dùng `mysqld.exe` trong `C:\xampp\mysql\bin`, chỗ khác thì đặt biến `QV_MYSQL_BIN`). Lệnh tự bật **1 MariaDB riêng** ở cổng trống với dữ liệu tạm, xong thì tắt và xóa. Không đụng MySQL thật (3306), `lan-config.json`, `backups/`, `uploads/`. Không gọi AI / Facebook thật, không tốn tiền.
+- Đang chạy MySQL thật hay máy chủ phần mềm cũng không sao.
+- Thử đồng bộ trên cấu trúc database thật: tự lấy file `.sql` mới nhất trong thư mục sao lưu (chỉ đọc cấu trúc, bỏ dữ liệu). Chọn file khác: `--dump <file.sql>`, bỏ qua: `--no-dump`.
+- Kết quả: mỗi bộ 1 dòng `OK` / `LỖI`; lỗi thì in các dòng FAIL. Nhật ký + ảnh chụp màn hình ở thư mục tạm in ra cuối (qua hết thì tự xóa, giữ lại: `--keep`).
+- Bộ test ở `backend/tests/suites/`, dùng chung `backend/tests/lib/test-db.js` (chặn chạy nhầm vào MySQL thật).

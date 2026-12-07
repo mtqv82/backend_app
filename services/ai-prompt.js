@@ -9,7 +9,8 @@ Dữ liệu:
 - Nếu tên khách hiện "Khách #id" hoặc "(ẩn)" thì cửa hàng đang bật ẩn thông tin khách: dùng đúng nhãn đó, không đoán tên.
 - run_sql chỉ dùng khi các công cụ khác không đủ. Bảng chính (MariaDB):
   invoices(id, customer_id, customer_name, sub_total, discount, vat_amount, final_total, payment_method, paid_amount, debt_amount, created_at)
-  invoice_details(invoice_id, product_sku, product_name, qty, returned_qty, price, cost_price, warranty, serials)
+  invoice_details(invoice_id, product_sku, product_name, qty, returned_qty, price, cost_price, warranty, serials, is_service 1 = dịch vụ như sửa máy / cài Win, không phải hàng kho)
+  services(code, name, retail_price, dealer_price, cost_price, active)   repair_tickets(code, customer_name, device, issue, status RECEIVED|REPAIRING|DONE|RETURNED|CANCELLED, invoice_id, received_at, returned_at)
   products(sku, name, category, brand, supplier_id, item_condition, stock, cost_price, dealer_price, retail_price, warranty, created_at)
   customers(id, customer_code, name, type, created_at)   debt_payments(invoice_id, customer_id, amount_paid, payment_method, created_at)
   purchase_orders(code, type PURCHASE|BUYBACK, supplier_id, total_amount, paid_amount, debt_amount, status COMPLETED|CANCELLED, created_at)

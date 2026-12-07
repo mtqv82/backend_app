@@ -1,5 +1,6 @@
 // CÔNG NỢ KHÁCH HÀNG: danh sách khách nợ, chi tiết, thu nợ, phiếu thu
 const db = require("../config/db");
+const cashbook = require("./cashbook.ctrl");
 
 const num = (v) => Math.round(Number(String(v ?? "").replace(/[^0-9.-]/g, "")) || 0);
 
@@ -138,7 +139,17 @@ exports.payDebt = async (req, res) => {
       method: b.payment_method || b.paymentMethod,
       note: String(b.note || "").trim(),
     });
+    // Sổ quỹ: tiền thu nợ vào quỹ theo hình thức (tiền mặt / chuyển khoản)
+    await cashbook.record(conn, "DEBT", {
+      amount: receipt.amount,
+      method: receipt.payment_method,
+      partner: receipt.customer.name,
+      note: receipt.note,
+      ref_type: "debt_receipt",
+      ref_code: receipt.receipt_code,
+    });
     await conn.commit();
+    cashbook.notify(req);
     res.json({ success: true, message: `Đã thu ${receipt.amount.toLocaleString("vi-VN")} đ (${receipt.receipt_code})`, receipt });
   } catch (err) {
     await conn.rollback();

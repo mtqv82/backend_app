@@ -1,5 +1,8 @@
 const db = require("../config/db");
 const { logMovement } = require("../services/stock");
+const { CUSTOM_CODE } = require("./service.ctrl");
+const { attachInvoice } = require("./repair.ctrl");
+const cashbook = require("./cashbook.ctrl");
 
 exports.processCheckout = async (req, res) => {
   const connection = await db.getConnection();
@@ -163,6 +166,26 @@ exports.processCheckout = async (req, res) => {
         );
       }
 
+      // Dịch vụ (sửa máy, cài Win...): không trừ kho, không serial. Chi phí lấy từ danh sách dịch vụ.
+      if (item.is_service) {
+        let name = String(item.name || "").trim().slice(0, 255);
+        let svcCost = 0;
+        if (item.sku !== CUSTOM_CODE) {
+          const [[svc]] = await connection.query("SELECT name, cost_price FROM services WHERE code = ?", [item.sku]);
+          if (!svc) throw new Error(`Dịch vụ "${name || item.sku}" không còn trong danh sách dịch vụ.`);
+          name = name || svc.name;
+          svcCost = Number(svc.cost_price) || 0;
+        }
+        if (!name) throw new Error("Dịch vụ tự nhập cần có tên.");
+        if (price < 0) throw new Error(`Giá dịch vụ "${name}" không hợp lệ.`);
+        await connection.query(
+          `INSERT INTO invoice_details (invoice_id, product_sku, product_name, qty, price, cost_price, warranty, serials, is_service)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1)`,
+          [invoiceId, item.sku, name, qty, price, svcCost, warranty, serialNote],
+        );
+        continue;
+      }
+
       const [updateProduct] = await connection.query(
         `UPDATE products SET stock = stock - ? WHERE sku = ? AND stock >= ?`,
         [qty, item.sku, qty]
@@ -228,6 +251,20 @@ exports.processCheckout = async (req, res) => {
       });
     }
 
+    // Tính tiền cho phiếu nhận máy sửa -> gắn hóa đơn, chuyển "Đã trả máy"
+    const repairId = req.body?.repair_ticket_id;
+    const repair = repairId ? await attachInvoice(connection, repairId, invoiceId) : null;
+
+    // Sổ quỹ: số khách trả ngay (phần ghi nợ thì vào sổ lúc thu nợ). "Nợ / Trả chậm" trả trước 1 phần -> tiền mặt.
+    const cashIn = await cashbook.record(connection, "SALE", {
+      amount: finalTotal - debtAmount,
+      method: paymentMethod,
+      partner: cusName,
+      ref_type: "invoice",
+      ref_id: invoiceId,
+      ref_code: `HĐ #${invoiceId}`,
+    });
+
     const [[debtRow]] = await connection.query(
       "SELECT COALESCE(SUM(debt_amount),0) d FROM invoices WHERE customer_id = ?",
       [customerId]
@@ -237,7 +274,10 @@ exports.processCheckout = async (req, res) => {
     const totalDebt = isWalkIn ? debtAmount : Number(debtRow.d);
 
     await connection.commit();
+    if (repair) req.app.get("io")?.emit("repairs:changed", { id: repair.id, client: "" });
+    if (cashIn) cashbook.notify(req);
     res.json({
+      repairCode: repair?.code || null,
       paidAmount: finalTotal - debtAmount,
       previousDebt: totalDebt - debtAmount,
       totalDebt,

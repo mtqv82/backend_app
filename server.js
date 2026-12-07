@@ -32,6 +32,10 @@ const aiRoutes = require("./routes/ai.routes");
 const newsRoutes = require("./routes/news.routes");
 const backupRoutes = require("./routes/backup.routes");
 const videoRoutes = require("./routes/video.routes");
+const stockCountRoutes = require("./routes/stock-count.routes");
+const serviceRoutes = require("./routes/service.routes");
+const repairRoutes = require("./routes/repair.routes");
+const cashbookRoutes = require("./routes/cashbook.routes");
 
 const app = express();
 const server = http.createServer(app);
@@ -44,6 +48,7 @@ app.use(cors());
 app.use("/api/products/import", express.json({ limit: "20mb" }));
 app.use("/api/ai/chat", express.json({ limit: "2mb" }));
 app.use("/api/ai/fb", express.json({ limit: "1mb" })); // bài đăng Facebook dài (tối đa 60.000 ký tự tiếng Việt)
+app.use("/api/stock-counts", express.json({ limit: "5mb" })); // nhập file Excel kiểm kê (vài nghìn dòng)
 app.use(express.json());
 
 // Trang quản lý (index.html) chỉ mở được ngay trên máy chủ (127.0.0.1).
@@ -132,6 +137,10 @@ app.use("/api/ai", aiRoutes);
 app.use("/api/news", newsRoutes);
 app.use("/api/backup", backupRoutes);
 app.use("/api/video", videoRoutes);
+app.use("/api/stock-counts", stockCountRoutes);
+app.use("/api/services", serviceRoutes);
+app.use("/api/repairs", repairRoutes);
+app.use("/api/cashbook", cashbookRoutes);
 io.on("connection", (socket) => {
   console.log(`[Socket] Thiết bị kết nối: ${socket.id}`);
   socket.on("disconnect", () =>

@@ -1,5 +1,6 @@
 const db = require("../config/db");
 const { logMovement } = require("../services/stock");
+const cashbook = require("./cashbook.ctrl");
 const { getPrefixes, invoiceIdFromCode } = require("../services/doc-codes");
 
 // Số tiền / số lượng gõ tay: VNĐ không có số lẻ nên bỏ hết dấu chấm, phẩy, "đ"...
@@ -41,7 +42,8 @@ exports.getInvoices = async (req, res) => {
         d.cost_price,
         d.warranty,
         d.serials,
-        COALESCE(p.category, 'Linh kiện') AS category
+        d.is_service,
+        CASE WHEN d.is_service = 1 THEN 'Dịch vụ' ELSE COALESCE(p.category, 'Linh kiện') END AS category
       FROM invoices i
       LEFT JOIN invoice_details d ON i.id = d.invoice_id
       LEFT JOIN products p ON d.product_sku = p.sku
@@ -93,8 +95,8 @@ exports.getInvoiceDetailById = async (req, res) => {
         i.*, 
         (SELECT COALESCE(SUM(x.debt_amount),0) FROM invoices x WHERE x.customer_id = i.customer_id) AS customer_total_debt,
         (SELECT c.customer_code FROM customers c WHERE c.id = i.customer_id) AS customer_code,
-        d.id AS detail_id, d.product_sku, d.product_name, d.qty, d.returned_qty, d.price, d.cost_price, d.warranty, d.serials, 
-        p.category 
+        d.id AS detail_id, d.product_sku, d.product_name, d.qty, d.returned_qty, d.price, d.cost_price, d.warranty, d.serials, d.is_service,
+        CASE WHEN d.is_service = 1 THEN 'Dịch vụ' ELSE p.category END AS category
       FROM invoices i
       LEFT JOIN invoice_details d ON i.id = d.invoice_id
       LEFT JOIN products p ON d.product_sku = p.sku
@@ -135,8 +137,9 @@ exports.getCustomerHistory = async (req, res) => {
         d.qty,
         d.returned_qty,
         d.price,
-        d.serials
-      FROM invoices i 
+        d.serials,
+        d.is_service
+      FROM invoices i
       LEFT JOIN invoice_details d ON i.id = d.invoice_id
       WHERE 
     `;
@@ -199,6 +202,7 @@ exports.getCustomerHistory = async (req, res) => {
           returned_qty: row.returned_qty || 0,
           price: row.price,
           serials: parsedSerials,
+          is_service: !!row.is_service,
         });
       }
     });
@@ -232,14 +236,22 @@ exports.returnInvoiceItems = async (req, res) => {
     }
 
     let totalRefund = 0;
+    let totalCost = 0; // giá vốn hàng trả (lãi lỗ ở sổ quỹ tính vào ngày trả)
     const today = new Date().toLocaleDateString("vi-VN");
 
     for (let item of itemsToReturn) {
       if (item.qty <= 0) throw new Error("Số lượng trả phải lớn hơn 0!");
 
+      // Theo đúng dòng (detail_id): 1 hóa đơn có thể có nhiều dòng "Dịch vụ khác" cùng mã DV-KHAC.
+      // Bản app cũ chưa gửi detail_id -> tìm theo mã như trước.
+      const detailId = Number(item.detail_id) || 0;
       const [invDetails] = await conn.query(
-        "SELECT qty, price FROM invoice_details WHERE invoice_id = ? AND product_sku = ?",
-        [invoiceId, item.sku],
+        detailId
+          ? `SELECT d.id, d.qty, d.price, d.is_service, ${cashbook.COST} AS unit_cost FROM invoice_details d
+             LEFT JOIN products p ON p.sku = d.product_sku WHERE d.id = ? AND d.invoice_id = ?`
+          : `SELECT d.id, d.qty, d.price, d.is_service, ${cashbook.COST} AS unit_cost FROM invoice_details d
+             LEFT JOIN products p ON p.sku = d.product_sku WHERE d.invoice_id = ? AND d.product_sku = ?`,
+        detailId ? [detailId, invoiceId] : [invoiceId, item.sku],
       );
 
       if (invDetails.length === 0) {
@@ -257,15 +269,18 @@ exports.returnInvoiceItems = async (req, res) => {
         );
       }
 
-      await conn.query("UPDATE products SET stock = stock + ? WHERE sku = ?", [
-        item.qty,
-        item.sku,
-      ]);
-      await logMovement(conn, {
-        sku: item.sku, change: item.qty, type: "RETURN", refType: "invoice", refId: invoiceId, note: "Khách trả hàng",
-      });
+      // Dịch vụ (sửa máy, cài Win...) không có trong kho: chỉ hoàn tiền
+      if (!invDetails[0].is_service) {
+        await conn.query("UPDATE products SET stock = stock + ? WHERE sku = ?", [
+          item.qty,
+          item.sku,
+        ]);
+        await logMovement(conn, {
+          sku: item.sku, change: item.qty, type: "RETURN", refType: "invoice", refId: invoiceId, note: "Khách trả hàng",
+        });
+      }
 
-      if (item.serials && item.serials.length > 0) {
+      if (!invDetails[0].is_service && item.serials && item.serials.length > 0) {
         await conn.query(
           "UPDATE product_serials SET status = 'IN_STOCK', invoice_id = NULL WHERE serial_number IN (?) AND product_sku = ?",
           [item.serials, item.sku],
@@ -278,11 +293,12 @@ exports.returnInvoiceItems = async (req, res) => {
       await conn.query(
         `UPDATE invoice_details
          SET qty = ?, returned_qty = returned_qty + ?, returned_at = NOW()
-         WHERE invoice_id = ? AND product_sku = ?`,
-        [remainingQty, item.qty, invoiceId, item.sku],
+         WHERE id = ?`,
+        [remainingQty, item.qty, invDetails[0].id],
       );
 
       totalRefund += originalPrice * item.qty;
+      totalCost += (Number(invDetails[0].unit_cost) || 0) * item.qty;
     }
 
     const returnedItemNames = itemsToReturn
@@ -290,7 +306,7 @@ exports.returnInvoiceItems = async (req, res) => {
       .join(", ");
 
     // Tiền trả hàng: trừ vào nợ trước, phần còn lại mới hoàn tiền mặt cho khách
-    const [[inv]] = await conn.query("SELECT final_total, paid_amount FROM invoices WHERE id = ? FOR UPDATE", [invoiceId]);
+    const [[inv]] = await conn.query("SELECT final_total, paid_amount, payment_method, customer_name FROM invoices WHERE id = ? FOR UPDATE", [invoiceId]);
     const newFinal = Math.max(Number(inv.final_total) - totalRefund, 0);
     const oldDebt = Math.max(Number(inv.final_total) - Number(inv.paid_amount), 0);
     const cashBack = Math.max(Number(inv.paid_amount) - newFinal, 0);
@@ -312,7 +328,26 @@ exports.returnInvoiceItems = async (req, res) => {
       [newFinal, invoiceId, today, returnedItemNames, invoiceId],
     );
 
+    // Sổ quỹ: ghi lần trả này vào đúng ngày trả (lãi lỗ) + tiền hoàn cho khách (chi khỏi quỹ)
+    await conn.query(
+      "INSERT INTO sales_returns (invoice_id, amount, goods_value, cost, cash_back, debt_reduced, items) VALUES (?, ?, ?, ?, ?, ?, ?)",
+      [
+        invoiceId, Math.round(Number(inv.final_total) - newFinal), Math.round(totalRefund), Math.round(totalCost),
+        Math.round(cashBack), Math.round(debtReduced), returnedItemNames.slice(0, 1000),
+      ],
+    );
+    await cashbook.record(conn, "REFUND", {
+      amount: cashBack,
+      method: inv.payment_method,
+      partner: inv.customer_name,
+      note: `Trả: ${returnedItemNames}`,
+      ref_type: "invoice",
+      ref_id: Number(invoiceId),
+      ref_code: `HĐ #${invoiceId}`,
+    });
+
     await conn.commit();
+    cashbook.notify(req);
     res.json({
       success: true,
       refund: totalRefund,
@@ -428,6 +463,8 @@ exports.updateInvoiceField = async (req, res) => {
 
       if (field === "category") {
         // Danh mục hiển thị lấy từ sản phẩm -> sửa ở bảng products
+        const [[line]] = await connection.query("SELECT is_service FROM invoice_details WHERE id = ?", [id]);
+        if (line?.is_service) throw new Error("Dòng dịch vụ luôn thuộc nhóm 'Dịch vụ', không đổi danh mục được");
         await connection.query(
           `UPDATE products p JOIN invoice_details d ON d.product_sku = p.sku
            SET p.category = ? WHERE d.id = ?`,
@@ -437,10 +474,10 @@ exports.updateInvoiceField = async (req, res) => {
         if (field === "qty") {
           // Bán thêm/bớt -> trừ/cộng lại tồn kho tương ứng
           const [[old]] = await connection.query(
-            `SELECT qty, product_sku, invoice_id FROM invoice_details WHERE id = ?`,
+            `SELECT qty, product_sku, invoice_id, is_service FROM invoice_details WHERE id = ?`,
             [id]
           );
-          if (old) {
+          if (old && !old.is_service) { // dịch vụ không trừ / cộng kho
             const diff = parsedValue - Number(old.qty);
             if (diff !== 0) {
               const [r] = await connection.query(
