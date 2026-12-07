@@ -86,10 +86,16 @@ require.cache[key] = { id: key, filename: key, loaded: true, exports: fakeDb };
       const plan = pv.lines.join("\n").split("\n").filter((l) => /^\s*[+\-!~]\s/.test(l));
       console.log("     Kế hoạch xem trước:\n" + plan.map((l) => "       " + l.trim()).join("\n"));
       const adds = plan.filter((l) => /^\s*\+/.test(l));
-      check("Xem trước: tạo bảng stock_counts + stock_count_items", adds.some((l) => /stock_counts\b/.test(l)) && adds.some((l) => /stock_count_items/.test(l)), plan);
+      // File sao lưu cũ chưa có bảng kiểm kê -> tạo cả 3 bảng; bản mới đã có 2 bảng -> chỉ thêm bảng serial + cột mới
+      check("Xem trước: tạo bảng serial kiểm kê (stock_count_serials), bảng kiểm kê cũ thì thêm cột", adds.some((l) => /stock_count_serials/.test(l)), plan);
       check("Xem trước: không xóa gì (-), không mục cần sửa tay (!)", !plan.some((l) => /^\s*[-!]/.test(l)), plan);
-      // dòng store_settings id = 1 chỉ thiếu vì test bỏ hết dữ liệu (database thật đã có dòng này)
-      check("Xem trước: chỉ thêm bảng mới (kiểm kê, dịch vụ / phiếu sửa, sổ quỹ) và cột is_service, không đụng bảng khác", adds.every((l) => /stock_count|bảng services|bảng repair_tickets|invoice_details\.is_service|bảng cash_entries|bảng sales_returns/.test(l) || /store_settings: thêm dòng/.test(l)), adds);
+      // dòng store_settings id = 1 chỉ thiếu vì test bỏ hết dữ liệu (database thật đã có dòng này).
+      // customers.phone: database thật cũ bắt buộc có SĐT -> cho phép để trống (bán ghi nợ cho khách không SĐT)
+      check(
+        "Xem trước: chỉ thêm bảng / cột mới (kiểm kê, dịch vụ / phiếu sửa, sổ quỹ), cho SĐT khách để trống, không đụng bảng khác",
+        adds.every((l) => /stock_count|bảng services|bảng repair_tickets|invoice_details\.is_service|bảng cash_entries|bảng sales_returns|customers\.phone: cho phép để trống/.test(l) || /store_settings: thêm dòng/.test(l)),
+        adds,
+      );
 
       const ap = await capture(() => sync.syncSchema({ apply: true, db: REALS, auto: true, noBackup: true }));
       check(`Bật server (tự đồng bộ): làm ${ap.ret.done} việc, còn ${ap.ret.left}`, ap.ret.done >= 2 && ap.ret.left === 0, ap.lines);
@@ -401,6 +407,177 @@ require.cache[key] = { id: key, filename: key, loaded: true, exports: fakeDb };
     );
     const [[mvCount]] = await pool.query("SELECT COUNT(*) n FROM stock_movements WHERE type NOT IN ('OPENING','SALE','PURCHASE')");
     check("  ... không ghi thẻ kho", mvCount.n === 0, mvCount);
+
+    // ================= C. Serial, "Coi là 0" mở lại, cân bằng kho =================
+    console.log("--- C. Serial + cân bằng kho ---");
+    const SP = [
+      ["SN-A", 3], ["SN-B", 1], ["SN-C", 0], ["P-1", 5], ["P-2", 2], ["P-3", 4], ["P-4", 1], ["P-5", 2],
+    ];
+    for (const [sku, st] of SP) {
+      await pool.query("INSERT INTO products (sku, name, category, stock, cost_price, retail_price) VALUES (?, ?, 'SN', ?, 100000, 150000)", [sku, `Hàng ${sku}`, st]);
+      if (st) await pool.query("INSERT INTO stock_movements (product_sku, change_qty, stock_after, type) VALUES (?,?,?, 'OPENING')", [sku, st, st]);
+    }
+    await pool.query(
+      `INSERT INTO product_serials (product_sku, serial_number, status) VALUES
+       ('SN-A','A1','IN_STOCK'),('SN-A','A2','IN_STOCK'),('SN-A','A3','IN_STOCK'),('SN-B','B1','IN_STOCK'),('SN-C','C1','SOLD')`,
+    );
+    const serialOf = async (sn) => (await pool.query("SELECT product_sku sku, status FROM product_serials WHERE serial_number = ?", [sn]))[0][0] || null;
+    const stockOf = async (sku) => (await pool.query("SELECT stock FROM products WHERE sku = ?", [sku]))[0][0]?.stock;
+
+    r = await call("POST", "/", { title: "Kiểm serial", categories: ["SN"] });
+    const k = r.data.id;
+    check("Lập phiếu loại SN (chỉ hàng có tồn): 7 mã (SN-C tồn 0 không có)", r.status === 200 && r.data.items === 7, r);
+    c = (await call("GET", `/${k}`)).data;
+    const kid = (sku) => itemOf(c, sku)?.id;
+    const snOf = (cc, sku) => cc.serials.filter((s) => s.item_id === itemOf(cc, sku)?.id).map((s) => `${s.serial}:${s.state}${s.on_app ? "" : ":la"}`).sort().join(",");
+    check("Phiếu trả serial trong kho của từng mã (chưa thấy)", snOf(c, "SN-A") === "A1:wait,A2:wait,A3:wait" && snOf(c, "SN-B") === "B1:wait", c.serials);
+    check("  ... dòng mới: auto_zero = false, chưa cân bằng", itemOf(c, "SN-A").auto_zero === false && itemOf(c, "SN-A").adjusted_qty === null && c.balanced_at === null);
+    check("  ... serial_stock = số serial trong kho trên app (SN-A 3, SN-B 1, P-1 0)", itemOf(c, "SN-A").serial_stock === 3 && itemOf(c, "SN-B").serial_stock === 1 && itemOf(c, "P-1").serial_stock === 0, c.items.map((x) => [x.sku, x.serial_stock]));
+
+    r = await call("POST", `/${k}/serials`, { serials: ["A1", " a2 ", "A1", ""] });
+    check("Quét A1, a2 (trùng / khoảng trắng / hoa thường): thấy 2, Thực tế SN-A = 2", r.status === 200 && r.data.results.length === 2 && r.data.results.every((x) => x.result === "found") && r.data.items[0]?.counted_qty === 2, r.data);
+    check("  ... trả serial của dòng: A1, A2 thấy, A3 chưa", r.data.serials.map((s) => `${s.serial}:${s.state}`).sort().join(",") === "A1:found,A2:found,A3:wait", r.data.serials);
+    r = await call("POST", `/${k}/serials`, { serials: ["A1"] });
+    check("Quét lại A1 -> 'already', không đổi số", r.data.results[0]?.result === "already" && r.data.item_ids.length === 0, r.data);
+    r = await call("POST", `/${k}/serials`, { serials: ["C1"] });
+    c = (await call("GET", `/${k}`)).data;
+    check("Quét C1 (đã bán, mã SN-C chưa có trong phiếu): thêm SN-C vào phiếu, tính thừa", r.data.results[0]?.result === "extra" && r.data.added === 1 && itemOf(c, "SN-C")?.counted_qty === 1 && itemOf(c, "SN-C")?.system_qty === 0 && snOf(c, "SN-C") === "C1:found:la", [r.data, snOf(c, "SN-C")]);
+    r = await call("POST", `/${k}/serials`, { serials: ["KHONG-CO-1"] });
+    check("Quét serial không có trên app (không chọn dòng) -> 'unknown', không lưu", r.data.results[0]?.result === "unknown" && r.data.item_ids.length === 0, r.data);
+    r = await call("POST", `/${k}/serials`, { serials: ["NEW-SN-9"], item_id: kid("SN-B") });
+    check("Serial lạ quét trong dòng SN-B -> thừa của SN-B, Thực tế 1", r.data.results[0]?.result === "extra" && r.data.items[0]?.counted_qty === 1 && r.data.items[0]?.sku === "SN-B", r.data);
+    r = await call("POST", `/${k}/serials`, { serials: ["A3"], item_id: kid("SN-B") });
+    check("Serial A3 (trong kho của SN-A) quét ở dòng SN-B -> vẫn tính cho SN-A", r.data.results[0]?.result === "found" && r.data.results[0]?.sku === "SN-A", r.data);
+    r = await call("POST", `/${k}/serials`, { serials: ["A3"], item_id: kid("SN-A"), found: false });
+    check("Bỏ đánh dấu A3 -> SN-A còn 2", r.data.results[0]?.result === "removed" && r.data.items[0]?.counted_qty === 2, r.data);
+    await call("PUT", `/${k}/items`, { items: [{ id: kid("SN-A"), counted: 7 }] });
+    r = await call("POST", `/${k}/serials`, { serials: ["A3"] });
+    check("Đã gõ tay số khác (7): quét thêm serial không đè số gõ tay", r.data.items[0]?.counted_qty === 7, r.data.items);
+    await call("POST", `/${k}/serials`, { serials: ["A3"], found: false });
+    r = await call("PUT", `/${k}/items`, { items: [{ id: kid("SN-A"), counted: 2 }] });
+    check("  ... gõ lại bằng số serial thấy (2)", r.data.items[0]?.counted_qty === 2);
+    r = await call("POST", `/${k}/serials`, { serials: Array.from({ length: 2001 }, (_, i) => `X${i}`) });
+    check("Quá 2.000 serial mỗi lần -> 400", r.status === 400, r.status);
+    r = await call("POST", `/${k}/serials`, { serials: ["x".repeat(101)] });
+    check("Serial dài quá 100 ký tự -> 400", r.status === 400, r.status);
+
+    await call("PUT", `/${k}/items`, {
+      items: [{ id: kid("P-1"), counted: 4 }, { id: kid("P-2"), counted: 2 }, { id: kid("P-4"), counted: 0 }, { id: kid("P-5"), counted: 0 }],
+    });
+    r = await call("POST", `/${k}/balance`, { item_ids: [kid("P-1")] });
+    check("Cân bằng khi phiếu chưa chốt -> 409", r.status === 409, r);
+
+    // ---- Chốt "Coi là 0" rồi mở lại ----
+    r = await call("POST", `/${k}/finish`, { uncounted: "zero" });
+    c = (await call("GET", `/${k}`)).data;
+    check("Chốt 'Coi là 0': P-3 = 0, đánh dấu tự điền; P-4 đếm thật 0 không đánh dấu", r.status === 200 && itemOf(c, "P-3").counted_qty === 0 && itemOf(c, "P-3").auto_zero === true && itemOf(c, "P-4").auto_zero === false, c.items);
+    check("  ... serial lúc chốt: A3, B1 không thấy; NEW-SN-9, C1 lạ", snOf(c, "SN-A") === "A1:found,A2:found,A3:missing" && snOf(c, "SN-B") === "B1:missing,NEW-SN-9:found:la" && snOf(c, "SN-C") === "C1:found:la", [snOf(c, "SN-A"), snOf(c, "SN-B"), snOf(c, "SN-C")]);
+    r = await call("POST", `/${k}/reopen`);
+    c = (await call("GET", `/${k}`)).data;
+    check("Mở lại: P-3 trả về chưa đếm, P-4 vẫn 0", r.status === 200 && itemOf(c, "P-3").counted_qty === null && itemOf(c, "P-3").counted_at === null && itemOf(c, "P-3").auto_zero === false && itemOf(c, "P-4").counted_qty === 0, c.items);
+    check("  ... serial không thấy trả về 'chưa thấy'", snOf(c, "SN-A") === "A1:found,A2:found,A3:wait" && snOf(c, "SN-B") === "B1:wait,NEW-SN-9:found:la", [snOf(c, "SN-A"), snOf(c, "SN-B")]);
+    await call("POST", `/${k}/finish`, { uncounted: "zero" });
+    await call("PUT", `/${k}/items`, { items: [{ id: kid("P-3"), counted: 4 }] }); // phiếu đã chốt -> 409, không đổi
+    await call("POST", `/${k}/reopen`);
+    r = await call("PUT", `/${k}/items`, { items: [{ id: kid("P-3"), counted: 4 }] });
+    check("Mở lại rồi gõ số cho dòng từng tự điền 0", r.data.items[0]?.counted_qty === 4 && r.data.items[0]?.auto_zero === false, r.data.items);
+    await call("PUT", `/${k}/items`, { items: [{ id: kid("P-3"), counted: "" }] });
+    r = await call("POST", `/${k}/finish`, { uncounted: "keep" });
+    check("Chốt lại (giữ chưa đếm)", r.status === 200);
+
+    // ---- Cân bằng kho ----
+    await move("P-1", -1); // bán 1 sau khi chốt: tồn 4
+    await move("P-5", -1); // tồn 1, đếm 0 -> tồn mới sẽ âm
+    const stocks0 = {};
+    for (const [sku] of SP) stocks0[sku] = await stockOf(sku);
+    r = await call("POST", `/${k}/balance`, { item_ids: [kid("P-1"), kid("P-5")] });
+    check("Cân bằng: 1 dòng tồn mới âm -> 400 báo mã, không đổi gì", r.status === 400 && /P-5/.test(r.data.error) && /âm/.test(r.data.error) && (await stockOf("P-1")) === 4, r);
+    r = await call("POST", `/${k}/balance`, { item_ids: [kid("P-3")] });
+    check("Cân bằng dòng chưa đếm -> 400", r.status === 400 && /chưa đếm/.test(r.data.error), r);
+    r = await call("POST", `/${k}/balance`, { item_ids: [kid("P-2")] });
+    check("Cân bằng dòng khớp -> 400", r.status === 400 && /không lệch/.test(r.data.error), r);
+    r = await call("POST", `/${k}/balance`, { item_ids: [] });
+    check("Không chọn dòng nào -> 400", r.status === 400, r);
+
+    events.length = 0;
+    r = await call("POST", `/${k}/balance`, { item_ids: [kid("SN-A"), kid("SN-B"), kid("SN-C"), kid("P-1"), kid("P-4")] });
+    check(
+      "Cân bằng 5 mã: 4 mã đổi tồn, 2 serial mất, 1 serial thêm, 1 serial lạ giữ nguyên",
+      r.status === 200 && r.data.balanced === 5 && r.data.stock_changed === 4 && r.data.serial_lost === 2 && r.data.serial_added === 1 && r.data.serial_kept === 1,
+      r,
+    );
+    const st1 = {};
+    for (const [sku] of SP) st1[sku] = await stockOf(sku);
+    check(
+      "  ... tồn mới = tồn hiện tại + lệch (SN-A 2, SN-B 1, SN-C 1, P-1 3 giữ phần bán sau đó, P-4 0), mã khác không đổi",
+      st1["SN-A"] === 2 && st1["SN-B"] === 1 && st1["SN-C"] === 1 && st1["P-1"] === 3 && st1["P-4"] === 0 && st1["P-2"] === 2 && st1["P-5"] === 1 && st1["P-3"] === 4,
+      st1,
+    );
+    const sA3 = await serialOf("A3");
+    const sB1 = await serialOf("B1");
+    const sNew = await serialOf("NEW-SN-9");
+    const sC1 = await serialOf("C1");
+    check("  ... serial: A3, B1 -> LOST; NEW-SN-9 thêm vào kho SN-B; C1 (đã bán) giữ nguyên", sA3?.status === "LOST" && sB1?.status === "LOST" && sNew?.status === "IN_STOCK" && sNew?.sku === "SN-B" && sC1?.status === "SOLD", { sA3, sB1, sNew, sC1 });
+    const [stm] = await pool.query("SELECT product_sku, change_qty, stock_after, ref_type, ref_id, note FROM stock_movements WHERE type = 'STOCKTAKE' ORDER BY id");
+    check(
+      "  ... thẻ kho: 4 dòng 'STOCKTAKE' kèm mã phiếu, tồn sau đúng",
+      stm.length === 4 && stm.every((m) => m.ref_type === "stock_count" && m.ref_id === k && m.note.startsWith(c.code)) &&
+        stm.find((m) => m.product_sku === "P-1")?.change_qty === -1 && stm.find((m) => m.product_sku === "P-1")?.stock_after === 3 &&
+        stm.find((m) => m.product_sku === "SN-C")?.change_qty === 1,
+      stm,
+    );
+    c = (await call("GET", `/${k}`)).data;
+    check("  ... phiếu: đã cân bằng lúc..., từng dòng ghi số đã cân bằng", !!c.balanced_at && itemOf(c, "SN-A").adjusted_qty === -1 && itemOf(c, "SN-B").adjusted_qty === 0 && itemOf(c, "P-2").adjusted_qty === null, c.items.map((x) => [x.sku, x.adjusted_qty]));
+    check("  ... serial ghi đã đổi (LOST / ADDED)", c.serials.find((s) => s.serial === "A3")?.applied === "LOST" && c.serials.find((s) => s.serial === "NEW-SN-9")?.applied === "ADDED" && c.serials.find((s) => s.serial === "C1")?.applied === null, c.serials);
+    check("  ... serial_stock sau cân bằng: SN-A 2 (A3 mất), SN-B 1 (B1 mất, NEW-SN-9 thêm)", itemOf(c, "SN-A").serial_stock === 2 && itemOf(c, "SN-B").serial_stock === 1, c.items.map((x) => [x.sku, x.serial_stock]));
+    check("  ... báo máy khác", events.some((e) => e.ev === "stock-counts:changed" && e.id === k), events);
+    r = await call("POST", `/${k}/balance`, { item_ids: [kid("SN-A")] });
+    check("Cân bằng lại dòng đã cân bằng -> 409", r.status === 409 && /đã cân bằng/.test(r.data.error), r);
+    const lockedB = await Promise.all([call("POST", `/${k}/reopen`), call("DELETE", `/${k}`)]);
+    check("Đã cân bằng: mở lại / xóa phiếu -> 409 (hoàn tác trước)", lockedB.every((x) => x.status === 409 && /Hoàn tác/.test(x.data.error)), lockedB);
+    r = await call("GET", "/");
+    check("Danh sách: phiếu có giờ cân bằng", !!r.data.find((x) => x.id === k)?.balanced_at);
+
+    // Thẻ kho (trang Nhập hàng): hiện mã phiếu kiểm kê
+    const papp = express();
+    papp.use("/api/purchases", require(path.join(BACKEND, "routes", "purchase.routes.js")));
+    const psrv = await new Promise((ok) => {
+      const s = papp.listen(0, "127.0.0.1", () => ok(s));
+    });
+    const mv = await (await fetch(`http://127.0.0.1:${psrv.address().port}/api/purchases/stock-movements?sku=P-1`)).json();
+    psrv.close();
+    check("Thẻ kho: dòng kiểm kê ghi mã phiếu", mv[0]?.type === "STOCKTAKE" && mv[0]?.ref_code === c.code, mv.slice(0, 2));
+
+    // ---- Hoàn tác ----
+    await move("SN-C", -1); // bán mất 1 SN-C (vừa cân bằng +1) -> hoàn tác sẽ âm
+    r = await call("POST", `/${k}/unbalance`);
+    check("Hoàn tác khi đã bán bớt hàng vừa cân bằng thừa -> 409 báo mã, không đổi gì", r.status === 409 && /SN-C/.test(r.data.error) && (await stockOf("SN-A")) === 2, r);
+    await move("SN-C", 1);
+    r = await call("POST", `/${k}/unbalance`);
+    const st2 = {};
+    for (const [sku] of SP) st2[sku] = await stockOf(sku);
+    check(
+      "Hoàn tác: tồn về như trước khi cân bằng",
+      r.status === 200 && r.data.reverted === 5 && Object.keys(stocks0).every((s) => st2[s] === stocks0[s]),
+      { r: r.data, stocks0, st2 },
+    );
+    check("  ... serial về như cũ (A3, B1 trong kho, NEW-SN-9 bỏ)", (await serialOf("A3"))?.status === "IN_STOCK" && (await serialOf("B1"))?.status === "IN_STOCK" && (await serialOf("NEW-SN-9")) === null);
+    const [[stN]] = await pool.query("SELECT COUNT(*) n, SUM(change_qty) s FROM stock_movements WHERE type = 'STOCKTAKE'");
+    check("  ... thẻ kho ghi thêm 4 dòng hoàn tác (tổng thay đổi = 0)", stN.n === 8 && Number(stN.s) === 0, stN);
+    c = (await call("GET", `/${k}`)).data;
+    check("  ... phiếu hết 'đã cân bằng'", c.balanced_at === null && c.items.every((x) => x.adjusted_qty === null) && c.serials.every((s) => !s.applied));
+    r = await call("POST", `/${k}/unbalance`);
+    check("Hoàn tác lần 2 -> 409", r.status === 409, r);
+    r = await call("POST", `/${k}/reopen`);
+    check("Hoàn tác xong thì mở lại được", r.status === 200, r);
+    r = await call("POST", `/${k}/serials`, { serials: ["B1"] });
+    check("Phiếu mở lại: quét serial được", r.status === 200 && r.data.results[0]?.result === "found", r.data);
+    r = await call("DELETE", `/${k}/items/${kid("SN-B")}`);
+    const [[scLeft]] = await pool.query("SELECT COUNT(*) n FROM stock_count_serials WHERE item_id = ?", [kid("SN-B")]);
+    check("Bỏ dòng khỏi phiếu: xóa luôn serial đã quét của dòng đó", r.status === 200 && scLeft.n === 0, scLeft);
+    r = await call("DELETE", `/${k}`);
+    const [[scAll]] = await pool.query("SELECT COUNT(*) n FROM stock_count_serials WHERE count_id = ?", [k]);
+    check("Xóa phiếu: xóa luôn serial của phiếu", r.status === 200 && scAll.n === 0, scAll);
 
     // ---- Phiếu lớn: 3.000 mã ----
     const N = 3000;

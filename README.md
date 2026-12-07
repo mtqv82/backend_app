@@ -179,13 +179,15 @@ Cài đặt > Sao lưu (`services/backup.js`, API `/api/backup`):
 
 ## Kiểm kê kho
 
-Trang Kiểm kê kho (`controllers/stock-count.ctrl.js`, API `/api/stock-counts`, bảng `stock_counts` + `stock_count_items`). Chỉ so sánh và báo cáo, **không sửa tồn kho**.
+Trang Kiểm kê kho (`controllers/stock-count.ctrl.js`, API `/api/stock-counts`, bảng `stock_counts` + `stock_count_items` + `stock_count_serials`). So sánh và báo cáo; tồn kho chỉ đổi khi bấm **Cân bằng kho** (hoàn tác được).
 
 - Lập phiếu: ghi lại số tồn trên app lúc đó theo loại hàng đã chọn (mặc định chỉ hàng có tồn), kèm mốc thẻ kho (`stock_movements`). Mã phiếu `KK-YYMMDD-NN`.
 - Nhập số thực tế: gõ trong app, hoặc Xuất Excel → điền cột "Thực tế" → Nhập Excel đã điền (mã có trên app mà chưa có trong phiếu thì thêm vào phiếu).
 - Bán / nhập sau lúc lấy số (theo thẻ kho) hiện "sau đó ±n" ở cột Trên app, để biết chỗ lệch có thể do bán trong lúc đếm. Phiếu lập từ trước mới đếm: menu … > Lấy lại số trên app.
 - Đã bù đơn: hàng thiếu vì đã xuất mà quên lên đơn (hoặc thừa vì quên phiếu nhập), sau đó làm đơn bù -> bấm "Đã bù đơn?" ở cột Lệch. Phần "sau đó" của dòng đó được tính vào số trên app (cùng chiều, không quá chỗ lệch), báo cáo ghi riêng mục "Đã bù đơn" (cột `settled`).
-- Chốt phiếu: mã chưa đếm coi là 0 hoặc để "chưa đếm". In / xuất Excel báo cáo lệch (giá trị lệch theo giá vốn chỉ có khi đang hiện giá vốn). Phiếu đã chốt mở lại được.
+- Serial (`product_serials`): mã có serial trong kho hiện nút **S/N đã thấy/trong kho** ở tên hàng. Bấm để tích từng serial hoặc quét; nút **Quét serial** ở thanh công cụ quét cả phiếu (app tự tìm mã hàng của serial, mã chưa có trong phiếu thì thêm vào; dán được nhiều serial). Cột Thực tế tự theo số serial đã thấy, trừ khi đã gõ tay số khác. Serial lạ (đã bán, của mã khác, chưa có trên app) tính thừa cho mã đó; serial không có trên app khi quét cả phiếu thì chọn mã hàng cho nó. Tìm trong phiếu tìm được theo serial.
+- Chốt phiếu: mã chưa đếm coi là 0 hoặc để "chưa đếm". Mã đã quét serial: serial chưa thấy ghi là "không thấy". In / xuất Excel báo cáo lệch (giá trị lệch theo giá vốn chỉ có khi đang hiện giá vốn; có mục Serial không thấy / Serial lạ). Phiếu đã chốt mở lại được: dòng "coi là 0" trở về chưa đếm, serial "không thấy" trở về chưa thấy.
+- Cân bằng kho (phiếu đã chốt): chọn các mã lệch → tồn mới = tồn hiện tại + lệch (hàng bán / nhập sau lúc lấy số vẫn giữ), thẻ kho ghi loại `STOCKTAKE` ("Kiểm kê") kèm mã phiếu. Serial không thấy → `LOST`, serial lạ chưa có trên app → thêm vào kho; serial lạ đã có trên app giữ nguyên (kiểm tra tay). Tồn mới âm thì không cho (sửa tay). Đã cân bằng thì không mở lại / xóa phiếu được; menu … > **Hoàn tác cân bằng kho** trả tồn + serial về như trước (ghi thêm dòng thẻ kho ngược lại).
 
 ## Sửa chữa & Dịch vụ
 

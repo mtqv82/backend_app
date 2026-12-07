@@ -314,10 +314,12 @@ exports.getStockMovements = async (req, res) => {
     const [rows] = await db.query(
       `SELECT m.*, p.name AS product_name,
          CASE WHEN m.ref_type = 'purchase' THEN po.code
-              WHEN m.ref_type = 'invoice' THEN CONCAT('HĐ #', m.ref_id) END AS ref_code
+              WHEN m.ref_type = 'invoice' THEN CONCAT('HĐ #', m.ref_id)
+              WHEN m.ref_type = 'stock_count' THEN sc.code END AS ref_code
        FROM stock_movements m
        LEFT JOIN products p ON p.sku = m.product_sku
        LEFT JOIN purchase_orders po ON m.ref_type = 'purchase' AND po.id = m.ref_id
+       LEFT JOIN stock_counts sc ON m.ref_type = 'stock_count' AND sc.id = m.ref_id
        ${where.length ? "WHERE " + where.join(" AND ") : ""}
        ORDER BY m.created_at DESC, m.id DESC
        LIMIT ${limit}`,

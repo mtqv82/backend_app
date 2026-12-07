@@ -6,8 +6,9 @@
  * @param {object} m
  * @param {string} m.sku
  * @param {number} m.change   số lượng thay đổi (+ nhập, - xuất)
- * @param {string} m.type     OPENING, CREATE, PURCHASE, BUYBACK, PURCHASE_CANCEL, SALE, RETURN, INVOICE_EDIT, ADJUST, IMPORT
- * @param {string} [m.refType] 'invoice' | 'purchase'
+ * @param {string} m.type     OPENING, CREATE, PURCHASE, BUYBACK, PURCHASE_CANCEL, SALE, RETURN, INVOICE_EDIT, ADJUST, IMPORT,
+ *                            STOCKTAKE (cân bằng kho theo phiếu kiểm kê)
+ * @param {string} [m.refType] 'invoice' | 'purchase' | 'stock_count'
  * @param {number} [m.refId]
  * @param {string} [m.note]
  */

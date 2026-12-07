@@ -83,19 +83,28 @@ const ymd = (d) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate(
       await admin.query(`INSERT INTO \`${REALS}\`.invoices (id, customer_name, final_total) VALUES (1, 'Cũ', 100000)`);
       await admin.query(`INSERT INTO \`${REALS}\`.invoice_details (invoice_id, product_sku, product_name, qty, price) VALUES (1, 'CPU-001', 'CPU cũ', 1, 100000)`);
 
+      // Bản sao lưu mới nhất có thể đã có sẵn bảng / cột của tính năng (database thật đã đồng bộ trước đó)
+      const [have] = await admin.query(
+        `SELECT TABLE_NAME t, COLUMN_NAME c FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = ?
+         AND ((TABLE_NAME IN ('services','repair_tickets') AND COLUMN_NAME = 'id') OR (TABLE_NAME = 'invoice_details' AND COLUMN_NAME = 'is_service'))`,
+        [REALS],
+      );
+      const had = new Set(have.map((x) => x.t));
       const pv = await capture(() => sync.syncSchema({ apply: false, db: REALS }));
       const plan = pv.lines.join("\n").split("\n").filter((l) => /^\s*[+\-!~]\s/.test(l));
       console.log("     Kế hoạch xem trước:\n" + plan.map((l) => "       " + l.trim()).join("\n"));
       const adds = plan.filter((l) => /^\s*\+/.test(l));
       check(
-        "Xem trước: tạo bảng services + repair_tickets, thêm cột invoice_details.is_service",
-        adds.some((l) => /\bservices\b/.test(l)) && adds.some((l) => /repair_tickets/.test(l)) && adds.some((l) => /is_service/.test(l)),
-        plan,
+        "Xem trước: tạo bảng services + repair_tickets, thêm cột invoice_details.is_service (hoặc bản sao lưu đã có sẵn)",
+        (had.has("services") || adds.some((l) => /\bservices\b/.test(l))) &&
+          (had.has("repair_tickets") || adds.some((l) => /repair_tickets/.test(l))) &&
+          (had.has("invoice_details") || adds.some((l) => /is_service/.test(l))),
+        { plan, had: [...had] },
       );
       check("Xem trước: không xóa gì (-), không mục cần sửa tay (!)", !plan.some((l) => /^\s*[-!]/.test(l)), plan);
       check(
-        "Xem trước: chỉ thêm bảng / cột mới của tính năng (kiểm kê, dịch vụ, sửa chữa, sổ quỹ)",
-        adds.every((l) => /stock_count|services|repair_tickets|is_service|cash_entries|sales_returns|store_settings: thêm dòng/.test(l)),
+        "Xem trước: chỉ thêm bảng / cột mới của tính năng (kiểm kê, dịch vụ, sửa chữa, sổ quỹ) + nới customers.phone",
+        adds.every((l) => /stock_count|services|repair_tickets|is_service|cash_entries|sales_returns|store_settings: thêm dòng|customers\.phone: cho phép để trống/.test(l)),
         adds,
       );
       const ap = await capture(() => sync.syncSchema({ apply: true, db: REALS, auto: true, noBackup: true }));

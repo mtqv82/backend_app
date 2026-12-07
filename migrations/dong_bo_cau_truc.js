@@ -119,7 +119,7 @@ const SCHEMA = [
       ID,
       col("product_sku", "VARCHAR(50) NOT NULL COMMENT 'Liên kết mã SKU linh kiện'"),
       col("serial_number", "VARCHAR(100) NOT NULL COMMENT 'Mã vạch S/N'"),
-      col("status", "VARCHAR(20) DEFAULT 'IN_STOCK' COMMENT 'IN_STOCK, SOLD, DEFECTIVE...'"),
+      col("status", "VARCHAR(20) DEFAULT 'IN_STOCK' COMMENT 'IN_STOCK, SOLD, LOST (cân bằng kho: kiểm kê không thấy), DEFECTIVE...'"),
       col("invoice_id", "INT NULL"),
       col("po_id", "INT NULL"),
       col("created_at", "TIMESTAMP NULL DEFAULT CURRENT_TIMESTAMP"),
@@ -391,6 +391,7 @@ const SCHEMA = [
       col("note", "TEXT NULL"),
       col("created_at", "DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP"),
       col("done_at", "DATETIME NULL"),
+      col("balanced_at", "DATETIME NULL COMMENT 'Lúc cân bằng kho theo phiếu, NULL = chưa'"),
     ],
     indexes: [uniq("uq_stock_counts_code", "code"), key("idx_stock_counts_status", "status")],
   },
@@ -412,6 +413,8 @@ const SCHEMA = [
       col("cost_price", "BIGINT NOT NULL DEFAULT 0 COMMENT 'Giá vốn lúc lấy số'"),
       col("note", "VARCHAR(255) NULL"),
       col("counted_at", "DATETIME NULL"),
+      col("auto_zero", "TINYINT(1) NOT NULL DEFAULT 0 COMMENT '1 = chưa đếm, lúc chốt app tự điền 0 (mở lại phiếu thì trả về chưa đếm)'"),
+      col("adjusted_qty", "INT NULL COMMENT 'Cân bằng kho: số đã cộng / trừ vào tồn, NULL = chưa cân bằng'"),
     ],
     indexes: [
       uniq("uq_sci_count_product", ["count_id", "product_id"]),
@@ -421,6 +424,25 @@ const SCHEMA = [
     fks: [
       fk("fk_sci_count", "count_id", "stock_counts", "id", "CASCADE", "CASCADE"),
       fk("fk_sci_product", "product_id", "products", "id", "SET NULL", "CASCADE"),
+    ],
+  },
+  {
+    table: "stock_count_serials",
+    about: "serial quét được khi kiểm kê + serial không thấy (ghi lúc chốt)",
+    columns: [
+      ID,
+      col("count_id", "INT NOT NULL"),
+      col("item_id", "INT NOT NULL"),
+      col("serial_number", "VARCHAR(100) NOT NULL"),
+      col("state", "VARCHAR(10) NOT NULL DEFAULT 'FOUND' COMMENT 'FOUND = quét thấy, MISSING = trong kho trên app mà không thấy (ghi lúc chốt)'"),
+      col("on_app", "TINYINT(1) NOT NULL DEFAULT 1 COMMENT 'FOUND: 1 = đang trong kho của mã này trên app, 0 = serial lạ (ghi lại lúc chốt)'"),
+      col("applied", "VARCHAR(10) NULL COMMENT 'Cân bằng kho đã đổi serial: LOST = đánh dấu mất, ADDED = thêm vào kho'"),
+      col("created_at", "DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP"),
+    ],
+    indexes: [uniq("uq_scs_count_serial", ["count_id", "serial_number"]), key("idx_scs_item", "item_id")],
+    fks: [
+      fk("fk_scs_count", "count_id", "stock_counts", "id", "CASCADE", "CASCADE"),
+      fk("fk_scs_item", "item_id", "stock_count_items", "id", "CASCADE", "CASCADE"),
     ],
   },
   {
@@ -692,11 +714,26 @@ async function buildPlan(conn, live, { keepUnknownData = false } = {}) {
         if (c.fill) fills.push({ t, c });
         return;
       }
-      if (normType(cur.type) !== normType(typeOf(c.def))) {
+      const sameType = normType(cur.type) === normType(typeOf(c.def));
+      if (!sameType) {
         colSteps.push(["~", `${t.table}.${c.name}: đang là ${cur.type}, code dùng ${typeOf(c.def)} (để nguyên)`]);
       }
       if (!/\bNOT\s+NULL\b/i.test(c.def) && cur.nullable === "NO") {
-        colSteps.push(["!", `${t.table}.${c.name}: đang bắt buộc có giá trị (NOT NULL) nhưng code cần để trống được, cần sửa tay`]);
+        if (sameType) {
+          // Cho phép để trống: không mất dữ liệu. Cột có UNIQUE blankToNull (vd customers.phone) thì đổi ô rỗng thành
+          // NULL luôn, để nhiều dòng cùng không có giá trị không bị báo trùng.
+          const blank = (t.indexes || []).some((e) => e.blankToNull && e.cols.map(lc).includes(lc(c.name)));
+          colSteps.push([
+            "+",
+            `${t.table}.${c.name}: cho phép để trống (đang bắt buộc có giá trị, code cần để trống được)${blank ? ", ô rỗng đổi thành để trống" : ""}`,
+            async () => {
+              await conn.query(`ALTER TABLE ${q(t.table)} MODIFY COLUMN ${q(c.name)} ${c.def}`);
+              if (blank) await conn.query(`UPDATE ${q(t.table)} SET ${q(c.name)} = NULL WHERE TRIM(${q(c.name)}) = ''`);
+            },
+          ]);
+        } else {
+          colSteps.push(["!", `${t.table}.${c.name}: đang bắt buộc có giá trị (NOT NULL) nhưng code cần để trống được, khác kiểu nên cần sửa tay`]);
+        }
       }
     });
     if (!missing) complete.push(t.table);

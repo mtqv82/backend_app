@@ -1,15 +1,22 @@
 // KIỂM KÊ KHO (trang "Kiểm kê kho", src/js/stock-count.js)
 // Mỗi tháng lập 1 phiếu: app ghi lại số tồn trên app lúc đó -> in phiếu / xuất Excel để đếm ->
-// nhập lại số thực tế (gõ tay hoặc nhập file Excel đã điền) -> xem hàng nào thiếu / thừa -> chốt phiếu.
-// - Chỉ so sánh và báo cáo, KHÔNG sửa tồn kho trên app.
+// nhập lại số thực tế (gõ tay, nhập file Excel đã điền, hoặc quét serial) -> xem hàng nào thiếu / thừa -> chốt phiếu
+// -> (tùy chọn) cân bằng kho.
+// - Lập phiếu, đếm, chốt: chỉ so sánh và báo cáo, KHÔNG sửa tồn kho. Chỉ "Cân bằng kho" (phiếu đã chốt) mới sửa
+//   tồn kho + thẻ kho (loại STOCKTAKE), và hoàn tác được.
 // - Nhập / bán sau lúc lấy số tính từ thẻ kho (stock_movements có id > movement_from), để biết
 //   chỗ lệch có thể do bán hàng trong lúc đang đếm.
 // - "Đã bù đơn" (settled): hàng thiếu vì đã xuất mà quên lên đơn, sau đó làm đơn bù (hoặc thừa vì quên phiếu nhập)
 //   -> phần nhập / bán sau lúc lấy số của dòng đó được tính vào số trên app, chỉ tới mức bằng chỗ lệch.
+// - Serial (stock_count_serials): quét serial thấy được -> FOUND. Lúc chốt, mã đã quét serial thì serial còn trong
+//   kho trên app mà không thấy ghi MISSING. Cân bằng kho: MISSING -> product_serials LOST, serial lạ chưa có trên app
+//   -> thêm vào kho.
 const db = require("../config/db");
+const { logMovement } = require("../services/stock");
 
 const MAX_QTY = 1000000;
 const MAX_ROWS = 10000;
+const MAX_SERIALS = 2000;
 const OPEN = "OPEN";
 const DONE = "DONE";
 
@@ -23,6 +30,7 @@ const toId = (v) => {
 const fail = (res, status, error, extra = {}) => res.status(status).json({ error, ...extra });
 const defaultTitle = (d = new Date()) => `Kiểm kê tháng ${pad(d.getMonth() + 1)}/${d.getFullYear()}`;
 const LOCKED = "Phiếu đã chốt. Bấm \"Mở lại phiếu\" nếu cần sửa.";
+const BALANCED = "Phiếu đã cân bằng kho. Bấm \"Hoàn tác cân bằng kho\" (menu …) trước.";
 
 // Báo các máy khác đang mở trang Kiểm kê. client = mã của máy vừa sửa (header X-QV-Client) để máy đó bỏ qua.
 const notify = (req, id) =>
@@ -70,6 +78,7 @@ const outHead = (h) => ({
   snapshot_at: iso(h.snapshot_at),
   created_at: iso(h.created_at),
   done_at: iso(h.done_at),
+  balanced_at: iso(h.balanced_at),
   note: h.note || "",
 });
 
@@ -87,8 +96,9 @@ function settleAdj(system, counted, later, settled) {
 }
 
 const ITEM_SQL = `SELECT i.id, i.product_id, COALESCE(p.sku, i.product_sku) AS sku, i.product_name AS name, i.category, i.brand,
-    i.system_qty, i.counted_qty, i.later_change, i.settled, i.cost_price, i.note, i.counted_at,
-    p.stock AS current_stock, (p.id IS NULL) AS deleted
+    i.system_qty, i.counted_qty, i.later_change, i.settled, i.cost_price, i.note, i.counted_at, i.auto_zero, i.adjusted_qty,
+    p.stock AS current_stock, (p.id IS NULL) AS deleted,
+    (SELECT COUNT(*) FROM product_serials ps WHERE ps.product_sku = p.sku AND ps.status = 'IN_STOCK') AS serial_stock
   FROM stock_count_items i
   LEFT JOIN products p ON p.id = i.product_id
   LEFT JOIN categories c ON c.name = i.category`;
@@ -119,7 +129,10 @@ const outItem = (r, later) => ({
   cost_price: Number(r.cost_price) || 0,
   note: r.note || "",
   counted_at: iso(r.counted_at),
+  auto_zero: !!r.auto_zero,
+  adjusted_qty: num(r.adjusted_qty),
   current_stock: num(r.current_stock),
+  serial_stock: Number(r.serial_stock) || 0, // số serial đang trong kho trên app (bây giờ)
   deleted: !!r.deleted,
 });
 
@@ -131,6 +144,73 @@ async function itemsOf(conn, head, where = "", params = []) {
 
 const loadHead = async (conn, id, lock = false) =>
   (await conn.query(`SELECT * FROM stock_counts WHERE id = ?${lock ? " FOR UPDATE" : ""}`, [id]))[0][0] || null;
+
+/**
+ * Serial của phiếu: [{ item_id, serial, state, on_app, applied, app_status, app_sku }]
+ * state: "found" = đã quét thấy, "wait" = đang trong kho trên app, chưa thấy (phiếu đang mở),
+ *        "missing" = không thấy (ghi lúc chốt, chỉ cho mã đã quét serial).
+ * on_app: serial thấy được đang nằm trong kho của đúng mã này trên app (false = serial lạ: đã bán, mã khác, chưa có).
+ * Phiếu đang mở tính theo app lúc này; phiếu đã chốt theo bảng ghi lúc chốt. itemIds: chỉ các dòng này.
+ */
+async function serialsOf(conn, head, itemIds = null) {
+  if (itemIds && !itemIds.length) return [];
+  const only = itemIds ? " AND i.id IN (?)" : "";
+  const params = itemIds ? [head.id, itemIds] : [head.id];
+  const open = head.status === OPEN;
+  const [scan] = await conn.query(
+    `SELECT s.item_id, s.serial_number AS serial, s.state, s.on_app, s.applied,
+       ps.status AS app_status, ps.product_sku AS app_sku, COALESCE(p.sku, i.product_sku) AS item_sku
+     FROM stock_count_serials s
+     JOIN stock_count_items i ON i.id = s.item_id
+     LEFT JOIN products p ON p.id = i.product_id
+     LEFT JOIN product_serials ps ON ps.serial_number = s.serial_number
+     WHERE s.count_id = ?${only}
+     ORDER BY s.id`,
+    params,
+  );
+  const out = [];
+  const seen = new Set();
+  for (const r of scan) {
+    seen.add(lc(r.serial));
+    const live = r.app_status === "IN_STOCK" && lc(r.app_sku) === lc(r.item_sku);
+    out.push({
+      item_id: r.item_id,
+      serial: r.serial,
+      state: r.state === "MISSING" ? "missing" : "found",
+      on_app: r.state === "MISSING" ? true : open ? live : !!r.on_app,
+      applied: r.applied || null,
+      app_status: r.app_status || null,
+      app_sku: r.app_sku || null,
+    });
+  }
+  if (open) {
+    const [stock] = await conn.query(
+      `SELECT i.id AS item_id, ps.serial_number AS serial, ps.product_sku AS app_sku
+       FROM stock_count_items i
+       LEFT JOIN products p ON p.id = i.product_id
+       JOIN product_serials ps ON ps.product_sku = COALESCE(p.sku, i.product_sku) AND ps.status = 'IN_STOCK'
+       WHERE i.count_id = ?${only}
+       ORDER BY ps.id`,
+      params,
+    );
+    for (const r of stock) {
+      if (seen.has(lc(r.serial))) continue;
+      out.push({ item_id: r.item_id, serial: r.serial, state: "wait", on_app: true, applied: null, app_status: "IN_STOCK", app_sku: r.app_sku });
+    }
+  }
+  return out;
+}
+
+/** Số serial đã quét thấy của từng dòng: Map(item_id -> n) */
+async function foundCounts(conn, countId, itemIds = null) {
+  if (itemIds && !itemIds.length) return new Map();
+  const [rows] = await conn.query(
+    `SELECT item_id, COUNT(*) AS n FROM stock_count_serials WHERE count_id = ? AND state = 'FOUND'${itemIds ? " AND item_id IN (?)" : ""}
+     GROUP BY item_id`,
+    itemIds ? [countId, itemIds] : [countId],
+  );
+  return new Map(rows.map((r) => [r.item_id, Number(r.n) || 0]));
+}
 
 /** Thêm 1 sản phẩm vào phiếu: số trên app = tồn hiện tại trừ phần nhập / bán sau lúc lấy số */
 async function addProduct(conn, head, p) {
@@ -315,7 +395,7 @@ exports.detail = async (req, res) => {
   try {
     const head = id && (await loadHead(db, id));
     if (!head) return fail(res, 404, "Không tìm thấy phiếu kiểm kê (có thể đã bị xóa)");
-    res.json({ ...outHead(head), items: await itemsOf(db, head) });
+    res.json({ ...outHead(head), items: await itemsOf(db, head), serials: await serialsOf(db, head) });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -351,8 +431,12 @@ exports.update = async (req, res) => {
 exports.remove = async (req, res) => {
   const id = toId(req.params.id);
   try {
-    const [r] = await db.query("DELETE FROM stock_counts WHERE id = ?", [id]);
-    if (!r.affectedRows) return fail(res, 404, "Không tìm thấy phiếu kiểm kê");
+    // Phiếu đã cân bằng kho: thẻ kho trỏ tới phiếu này, hoàn tác trước rồi mới xóa
+    const [r] = await db.query("DELETE FROM stock_counts WHERE id = ? AND balanced_at IS NULL", [id]);
+    if (!r.affectedRows) {
+      const head = id && (await loadHead(db, id));
+      return head ? fail(res, 409, BALANCED) : fail(res, 404, "Không tìm thấy phiếu kiểm kê");
+    }
     notify(req, id);
     res.json({ ok: true });
   } catch (err) {
@@ -446,7 +530,7 @@ exports.saveItems = async (req, res) => {
       const params = [];
       if (e.hasQty) {
         // counted_at gán trước (dùng giá trị cũ của counted_qty): chỉ đổi giờ khi số đổi
-        sets.push("counted_at = IF(counted_qty <=> ?, counted_at, IF(? IS NULL, NULL, NOW()))", "counted_qty = ?");
+        sets.push("counted_at = IF(counted_qty <=> ?, counted_at, IF(? IS NULL, NULL, NOW()))", "counted_qty = ?", "auto_zero = 0");
         params.push(e.qty, e.qty, e.qty);
       }
       if (e.hasNote) {
@@ -626,11 +710,33 @@ exports.finish = async (req, res) => {
       [head.movement_from, to, id],
     );
     if (zero) {
+      // auto_zero: mở lại phiếu thì các dòng này trả về "chưa đếm" (không lẫn với dòng đếm thật ra 0)
       await conn.query(
-        "UPDATE stock_count_items SET counted_qty = 0, counted_at = NOW() WHERE count_id = ? AND counted_qty IS NULL",
+        "UPDATE stock_count_items SET counted_qty = 0, counted_at = NOW(), auto_zero = 1 WHERE count_id = ? AND counted_qty IS NULL",
         [id],
       );
     }
+    // Serial: ghi lại serial lạ (không nằm trong kho của mã đó trên app) và serial không thấy của các mã đã quét serial
+    await conn.query(
+      `UPDATE stock_count_serials s
+       JOIN stock_count_items i ON i.id = s.item_id
+       LEFT JOIN products p ON p.id = i.product_id
+       LEFT JOIN product_serials ps ON ps.serial_number = s.serial_number
+       SET s.on_app = COALESCE(ps.status = 'IN_STOCK' AND ps.product_sku = COALESCE(p.sku, i.product_sku), 0)
+       WHERE s.count_id = ? AND s.state = 'FOUND'`,
+      [id],
+    );
+    await conn.query(
+      `INSERT INTO stock_count_serials (count_id, item_id, serial_number, state, on_app)
+       SELECT ?, i.id, ps.serial_number, 'MISSING', 1
+       FROM stock_count_items i
+       LEFT JOIN products p ON p.id = i.product_id
+       JOIN product_serials ps ON ps.product_sku = COALESCE(p.sku, i.product_sku) AND ps.status = 'IN_STOCK'
+       WHERE i.count_id = ?
+         AND EXISTS (SELECT 1 FROM stock_count_serials f WHERE f.item_id = i.id AND f.state = 'FOUND')
+         AND NOT EXISTS (SELECT 1 FROM stock_count_serials x WHERE x.count_id = ? AND x.serial_number = ps.serial_number)`,
+      [id, id, id],
+    );
     await conn.query("UPDATE stock_counts SET status = ?, done_at = NOW(), movement_to = ? WHERE id = ?", [DONE, to, id]);
     await conn.commit();
     notify(req, id);
@@ -657,11 +763,335 @@ exports.reopen = async (req, res) => {
       await conn.rollback();
       return fail(res, 409, "Phiếu này đang mở rồi");
     }
+    if (head.balanced_at) {
+      await conn.rollback();
+      return fail(res, 409, BALANCED);
+    }
     await conn.query("UPDATE stock_count_items SET later_change = NULL WHERE count_id = ?", [id]);
+    // Dòng app tự điền 0 lúc chốt ("Coi là 0") -> trả về chưa đếm
+    await conn.query(
+      "UPDATE stock_count_items SET counted_qty = NULL, counted_at = NULL, auto_zero = 0 WHERE count_id = ? AND auto_zero = 1",
+      [id],
+    );
+    // Serial không thấy ghi lúc chốt: tính lại khi chốt lần sau
+    await conn.query("DELETE FROM stock_count_serials WHERE count_id = ? AND state = 'MISSING'", [id]);
     await conn.query("UPDATE stock_counts SET status = ?, done_at = NULL, movement_to = NULL WHERE id = ?", [OPEN, id]);
     await conn.commit();
     notify(req, id);
     res.json({ ok: true });
+  } catch (err) {
+    await conn.rollback().catch(() => {});
+    res.status(500).json({ error: err.message });
+  } finally {
+    conn.release();
+  }
+};
+
+// ---------------- Serial ----------------
+// POST /:id/serials { serials: [...], item_id?, found?: true | false }
+// found (mặc định true) = đánh dấu đã thấy:
+//   - serial đang trong kho trên app -> tính cho mã của nó (mã chưa có trong phiếu thì thêm vào phiếu);
+//   - serial đã bán / mất -> tính là thừa cho dòng item_id, không có item_id thì cho mã của nó trên app;
+//   - serial không có trên app -> thừa cho dòng item_id, không có item_id thì bỏ qua (result "unknown").
+// found = false: bỏ đánh dấu (item_id: chỉ của dòng đó).
+// Số thực tế của dòng đi theo số serial đã thấy, trừ khi đã gõ tay số khác (không đè số gõ tay).
+exports.scanSerials = async (req, res) => {
+  const id = toId(req.params.id);
+  const b = req.body || {};
+  const hasItem = b.item_id !== undefined && b.item_id !== null && b.item_id !== "";
+  const itemId = hasItem ? toId(b.item_id) : null;
+  if (hasItem && !itemId) return fail(res, 400, "Dòng không hợp lệ");
+  const on = b.found !== false;
+  if (!Array.isArray(b.serials)) return fail(res, 400, "Không có serial nào");
+  const list = [];
+  const seen = new Set();
+  for (const s of b.serials) {
+    const v = String(s ?? "").trim();
+    if (!v || seen.has(lc(v))) continue;
+    if (v.length > 100) return fail(res, 400, `Serial "${v.slice(0, 30)}..." dài quá 100 ký tự`);
+    seen.add(lc(v));
+    list.push(v);
+  }
+  if (!list.length) return fail(res, 400, "Không có serial nào");
+  if (list.length > MAX_SERIALS) return fail(res, 400, `Tối đa ${MAX_SERIALS} serial mỗi lần`);
+
+  const conn = await db.getConnection();
+  try {
+    await conn.beginTransaction();
+    const head = id && (await loadHead(conn, id, true));
+    if (!head) {
+      await conn.rollback();
+      return fail(res, 404, "Không tìm thấy phiếu kiểm kê (có thể đã bị xóa)");
+    }
+    if (head.status !== OPEN) {
+      await conn.rollback();
+      return fail(res, 409, LOCKED);
+    }
+    const [cur] = await conn.query(
+      `SELECT i.id, COALESCE(p.sku, i.product_sku) AS sku, i.product_name AS name FROM stock_count_items i
+       LEFT JOIN products p ON p.id = i.product_id WHERE i.count_id = ?`,
+      [id],
+    );
+    const byItem = new Map(cur.map((r) => [r.id, r]));
+    const bySku = new Map(cur.map((r) => [lc(r.sku), r.id]));
+    if (itemId && !byItem.has(itemId)) {
+      await conn.rollback();
+      return fail(res, 409, "Dòng này không còn trong phiếu (máy khác vừa xóa). Tải lại phiếu.");
+    }
+    const [app] = await conn.query("SELECT serial_number, product_sku, status FROM product_serials WHERE serial_number IN (?)", [list]);
+    const appOf = new Map(app.map((r) => [lc(r.serial_number), r]));
+    const [mine] = await conn.query("SELECT serial_number, item_id, state FROM stock_count_serials WHERE count_id = ? AND serial_number IN (?)", [id, list]);
+    const mineOf = new Map(mine.map((r) => [lc(r.serial_number), r]));
+    const before = await foundCounts(conn, id);
+
+    /** Dòng của mã SKU trong phiếu; chưa có mà sản phẩm còn trên app thì thêm vào phiếu */
+    const itemOfSku = async (sku) => {
+      const have = bySku.get(lc(sku));
+      if (have) return { id: have, added: false };
+      const [[p]] = await conn.query(`SELECT ${PRODUCT_COLS} FROM products WHERE sku = ?`, [sku]);
+      if (!p) return null;
+      const nid = await addProduct(conn, head, p);
+      bySku.set(lc(p.sku), nid);
+      byItem.set(nid, { id: nid, sku: p.sku, name: p.name || "" });
+      return { id: nid, added: true };
+    };
+
+    const results = [];
+    const touched = new Set();
+    let added = 0;
+    for (const s of list) {
+      const a = appOf.get(lc(s));
+      const m = mineOf.get(lc(s));
+      const base = { serial: a?.serial_number || m?.serial_number || s, app_status: a?.status || null, app_sku: a?.product_sku || null };
+      if (!on) {
+        if (!m || m.state !== "FOUND" || (itemId && m.item_id !== itemId)) {
+          results.push({ ...base, result: "not_marked", item_id: m?.item_id || null });
+          continue;
+        }
+        await conn.query("DELETE FROM stock_count_serials WHERE count_id = ? AND serial_number = ?", [id, m.serial_number]);
+        touched.add(m.item_id);
+        results.push({ ...base, result: "removed", item_id: m.item_id });
+        continue;
+      }
+      if (m && m.state === "FOUND") {
+        const it = byItem.get(m.item_id);
+        results.push({ ...base, result: "already", item_id: m.item_id, sku: it?.sku, name: it?.name });
+        continue;
+      }
+      let target = null;
+      let result = "extra";
+      if (a?.status === "IN_STOCK") {
+        target = await itemOfSku(a.product_sku);
+        result = "found";
+      } else if (itemId) {
+        target = { id: itemId, added: false };
+      } else if (a) {
+        target = await itemOfSku(a.product_sku);
+      }
+      if (!target) {
+        results.push({ ...base, result: "unknown", item_id: null });
+        continue;
+      }
+      await conn.query(
+        `INSERT INTO stock_count_serials (count_id, item_id, serial_number, state, on_app) VALUES (?, ?, ?, 'FOUND', ?)
+         ON DUPLICATE KEY UPDATE item_id = VALUES(item_id), state = 'FOUND', on_app = VALUES(on_app), applied = NULL`,
+        [id, target.id, base.serial, result === "found" ? 1 : 0],
+      );
+      touched.add(target.id);
+      if (target.added) added++;
+      const it = byItem.get(target.id);
+      results.push({ ...base, result, item_id: target.id, sku: it?.sku, name: it?.name, added: target.added });
+    }
+
+    // Số thực tế đi theo số serial thấy: chỉ khi chưa nhập, hoặc đang bằng số serial thấy trước đó
+    const after = await foundCounts(conn, id, [...touched]);
+    for (const iid of touched) {
+      const was = before.get(iid) || 0;
+      const n = after.get(iid) || 0;
+      if (was === n) continue;
+      const qty = n || null;
+      await conn.query(
+        `UPDATE stock_count_items SET counted_at = IF(counted_qty <=> ?, counted_at, IF(? IS NULL, NULL, NOW())), counted_qty = ?, auto_zero = 0
+         WHERE id = ? AND count_id = ? AND (counted_qty IS NULL OR counted_qty = ?)`,
+        [qty, qty, qty, iid, id, was],
+      );
+    }
+    await conn.commit();
+
+    const ids = [...touched];
+    const items = ids.length ? await itemsOf(db, head, " AND i.id IN (?)", [ids]) : [];
+    const serials = await serialsOf(db, head, ids);
+    if (ids.length) notify(req, id);
+    res.json({ ok: true, results, added, item_ids: ids, items, serials });
+  } catch (err) {
+    await conn.rollback().catch(() => {});
+    res.status(500).json({ error: err.message });
+  } finally {
+    conn.release();
+  }
+};
+
+// ---------------- Cân bằng kho ----------------
+// POST /:id/balance { item_ids: [...] } (phiếu đã chốt). Mỗi dòng:
+//   - tồn mới = tồn hiện tại + lệch (lệch sau khi tính đơn bù) -> phần bán / nhập sau lúc lấy số vẫn giữ;
+//     thẻ kho ghi loại STOCKTAKE kèm mã phiếu;
+//   - mã đã quét serial: serial không thấy -> LOST (bỏ khỏi kho), serial lạ chưa có trên app -> thêm vào kho.
+//     Serial lạ đã có trên app (đã bán, mã khác...) giữ nguyên, kiểm tra tay.
+// Sai 1 dòng (đã cân bằng, chưa đếm, sản phẩm đã xóa, tồn mới âm...) là không làm gì.
+exports.balance = async (req, res) => {
+  const id = toId(req.params.id);
+  const raw = Array.isArray(req.body?.item_ids) ? req.body.item_ids : null;
+  const ids = raw ? [...new Set(raw.map(toId))] : [];
+  if (!ids.length || ids.some((x) => !x)) return fail(res, 400, "Chọn ít nhất 1 mã để cân bằng kho");
+  if (ids.length > MAX_ROWS) return fail(res, 400, `Tối đa ${MAX_ROWS} mã mỗi lần`);
+  const conn = await db.getConnection();
+  try {
+    await conn.beginTransaction();
+    const head = id && (await loadHead(conn, id, true));
+    if (!head) {
+      await conn.rollback();
+      return fail(res, 404, "Không tìm thấy phiếu kiểm kê (có thể đã bị xóa)");
+    }
+    if (head.status !== DONE) {
+      await conn.rollback();
+      return fail(res, 409, "Chốt phiếu trước rồi mới cân bằng kho.");
+    }
+    const [rows] = await conn.query(
+      `SELECT i.id, i.product_id, i.product_sku, i.system_qty, i.counted_qty, i.later_change, i.settled, i.adjusted_qty,
+         p.sku, p.stock
+       FROM stock_count_items i LEFT JOIN products p ON p.id = i.product_id
+       WHERE i.count_id = ? AND i.id IN (?) ORDER BY i.id FOR UPDATE`,
+      [id, ids],
+    );
+    if (rows.length !== ids.length) {
+      await conn.rollback();
+      return fail(res, 409, "Có dòng không còn trong phiếu. Tải lại phiếu.");
+    }
+    const [ser] = await conn.query(
+      `SELECT s.id, s.item_id, s.serial_number, s.state, s.on_app, ps.id AS app_id
+       FROM stock_count_serials s LEFT JOIN product_serials ps ON ps.serial_number = s.serial_number
+       WHERE s.count_id = ? AND s.item_id IN (?) AND s.applied IS NULL AND (s.state = 'MISSING' OR s.on_app = 0)`,
+      [id, ids],
+    );
+    const plan = [];
+    for (const r of rows) {
+      const sku = r.sku || r.product_sku;
+      const stop = async (status, msg) => {
+        await conn.rollback();
+        fail(res, status, `${sku}: ${msg}`);
+        return true;
+      };
+      if (r.adjusted_qty !== null && (await stop(409, "đã cân bằng kho rồi. Tải lại phiếu."))) return;
+      if (r.counted_qty === null && (await stop(400, "chưa đếm (không có số thực tế)"))) return;
+      if (!r.product_id && (await stop(400, "sản phẩm đã bị xóa khỏi app"))) return;
+      const diff =
+        Number(r.counted_qty) - Number(r.system_qty) -
+        settleAdj(Number(r.system_qty), Number(r.counted_qty), Number(r.later_change) || 0, !!r.settled);
+      const lost = ser.filter((s) => s.item_id === r.id && s.state === "MISSING");
+      const extra = ser.filter((s) => s.item_id === r.id && s.state === "FOUND" && !s.on_app);
+      if (!diff && !lost.length && !extra.length && (await stop(400, "không lệch, không cần cân bằng"))) return;
+      const stock = Number(r.stock) + diff;
+      if (stock < 0 && (await stop(400, `tồn mới sẽ âm (${stock}) vì đã bán / xuất sau lúc lấy số. Sửa tay ở trang Sản phẩm.`))) return;
+      plan.push({ r, sku, diff, stock, lost, extra });
+    }
+
+    let changed = 0;
+    let lostN = 0;
+    let addedN = 0;
+    let keptN = 0;
+    for (const { r, sku, diff, stock, lost, extra } of plan) {
+      if (diff) {
+        await conn.query("UPDATE products SET stock = ? WHERE id = ?", [stock, r.product_id]);
+        await logMovement(conn, {
+          sku, change: diff, type: "STOCKTAKE", refType: "stock_count", refId: id,
+          note: `${head.code}: kiểm kê ${diff < 0 ? "thiếu" : "thừa"} ${Math.abs(diff)}`,
+        });
+        changed++;
+      }
+      for (const s of lost) {
+        const [u] = await conn.query(
+          "UPDATE product_serials SET status = 'LOST' WHERE serial_number = ? AND product_sku = ? AND status = 'IN_STOCK'",
+          [s.serial_number, sku],
+        );
+        if (u.affectedRows) {
+          await conn.query("UPDATE stock_count_serials SET applied = 'LOST' WHERE id = ?", [s.id]);
+          lostN++;
+        } else keptN++; // đã bán / đổi sau lúc chốt
+      }
+      for (const s of extra) {
+        if (s.app_id) {
+          keptN++; // đã có trên app (đã bán, mã khác...): không tự đổi
+          continue;
+        }
+        await conn.query("INSERT INTO product_serials (product_sku, serial_number, status) VALUES (?, ?, 'IN_STOCK')", [sku, s.serial_number]);
+        await conn.query("UPDATE stock_count_serials SET applied = 'ADDED' WHERE id = ?", [s.id]);
+        addedN++;
+      }
+      await conn.query("UPDATE stock_count_items SET adjusted_qty = ? WHERE id = ?", [diff, r.id]);
+    }
+    await conn.query("UPDATE stock_counts SET balanced_at = COALESCE(balanced_at, NOW()) WHERE id = ?", [id]);
+    await conn.commit();
+    notify(req, id);
+    res.json({ ok: true, balanced: plan.length, stock_changed: changed, serial_lost: lostN, serial_added: addedN, serial_kept: keptN });
+  } catch (err) {
+    await conn.rollback().catch(() => {});
+    res.status(500).json({ error: err.message });
+  } finally {
+    conn.release();
+  }
+};
+
+// POST /:id/unbalance - hoàn tác mọi dòng đã cân bằng kho của phiếu (trả tồn kho + serial về như trước)
+exports.unbalance = async (req, res) => {
+  const id = toId(req.params.id);
+  const conn = await db.getConnection();
+  try {
+    await conn.beginTransaction();
+    const head = id && (await loadHead(conn, id, true));
+    if (!head) {
+      await conn.rollback();
+      return fail(res, 404, "Không tìm thấy phiếu kiểm kê (có thể đã bị xóa)");
+    }
+    if (!head.balanced_at) {
+      await conn.rollback();
+      return fail(res, 409, "Phiếu này chưa cân bằng kho.");
+    }
+    const [rows] = await conn.query(
+      `SELECT i.id, i.product_id, i.adjusted_qty, COALESCE(p.sku, i.product_sku) AS sku, p.stock
+       FROM stock_count_items i LEFT JOIN products p ON p.id = i.product_id
+       WHERE i.count_id = ? AND i.adjusted_qty IS NOT NULL ORDER BY i.id FOR UPDATE`,
+      [id],
+    );
+    for (const r of rows) {
+      const stock = Number(r.stock) - Number(r.adjusted_qty);
+      if (r.product_id && r.adjusted_qty && stock < 0) {
+        await conn.rollback();
+        return fail(res, 409, `${r.sku}: đã bán / xuất sau khi cân bằng, hoàn tác thì tồn âm (${stock}). Sửa tay ở trang Sản phẩm.`);
+      }
+    }
+    for (const r of rows) {
+      if (!r.product_id || !r.adjusted_qty) continue;
+      await conn.query("UPDATE products SET stock = stock - ? WHERE id = ?", [r.adjusted_qty, r.product_id]);
+      await logMovement(conn, {
+        sku: r.sku, change: -r.adjusted_qty, type: "STOCKTAKE", refType: "stock_count", refId: id,
+        note: `${head.code}: hoàn tác cân bằng kho`,
+      });
+    }
+    const [ser] = await conn.query("SELECT id, serial_number, applied FROM stock_count_serials WHERE count_id = ? AND applied IS NOT NULL", [id]);
+    let kept = 0;
+    for (const s of ser) {
+      const [u] =
+        s.applied === "LOST"
+          ? await conn.query("UPDATE product_serials SET status = 'IN_STOCK' WHERE serial_number = ? AND status = 'LOST'", [s.serial_number])
+          : await conn.query("DELETE FROM product_serials WHERE serial_number = ? AND status = 'IN_STOCK' AND invoice_id IS NULL", [s.serial_number]);
+      if (!u.affectedRows) kept++; // serial đã đổi sau khi cân bằng (đã bán...): giữ nguyên
+    }
+    await conn.query("UPDATE stock_count_serials SET applied = NULL WHERE count_id = ?", [id]);
+    await conn.query("UPDATE stock_count_items SET adjusted_qty = NULL WHERE count_id = ?", [id]);
+    await conn.query("UPDATE stock_counts SET balanced_at = NULL WHERE id = ?", [id]);
+    await conn.commit();
+    notify(req, id);
+    res.json({ ok: true, reverted: rows.length, serial_kept: kept });
   } catch (err) {
     await conn.rollback().catch(() => {});
     res.status(500).json({ error: err.message });

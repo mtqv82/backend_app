@@ -50,7 +50,7 @@ exports.updateCustomerField = async (req, res) => {
 
     // 2. Xử lý đặc biệt cho Số điện thoại (chống lỗi Duplicate NULL/rỗng như lúc thanh toán)
     let finalValue = value;
-    if (field === "phone" && value.trim() === "") {
+    if (field === "phone" && String(value ?? "").trim() === "") {
       finalValue = null;
     }
 
@@ -111,9 +111,11 @@ exports.addCustomer = async (req, res) => {
       code = "KH" + Math.floor(Date.now() % 100000);
     }
 
+    // Không có SĐT thì để NULL (UNIQUE cho phép nhiều NULL, còn chuỗi rỗng thì khách thứ 2 bị báo trùng)
+    const cleanPhone = String(phone ?? "").trim() || null;
     const [result] = await db.query(
       `INSERT INTO customers (customer_code, name, phone, type, address, note) VALUES (?, ?, ?, ?, ?, ?)`,
-      [code, name, phone, type || "Khách lẻ", address, note],
+      [code, name, cleanPhone, type || "Khách lẻ", address, note],
     );
     res.json({ id: result.insertId, message: "Đã thêm khách hàng" });
   } catch (err) {

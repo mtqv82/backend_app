@@ -141,6 +141,14 @@ stub("middlewares/upload.js", { single: () => (req, res, next) => next(), array:
       res.json({ ok: true });
     });
     app.get("/t/stock", async (req, res) => res.json((await pool.query("SELECT sku, stock FROM products ORDER BY sku"))[0]));
+    // Serial mẫu cho phần quét serial / cân bằng kho
+    app.post("/t/serials", async (req, res) => {
+      const { sku, serials, status = "IN_STOCK" } = req.body;
+      for (const s of serials) await pool.query("INSERT INTO product_serials (product_sku, serial_number, status) VALUES (?,?,?)", [sku, s, status]);
+      res.json({ ok: true });
+    });
+    app.get("/t/serials", async (req, res) =>
+      res.json((await pool.query("SELECT product_sku AS sku, serial_number AS serial, status FROM product_serials ORDER BY id"))[0]));
     const R = (f) => require(path.join(BACKEND, "routes", f));
     for (const [p, f] of [
       ["products", "product.routes"], ["categories", "category.routes"], ["brands", "brand.routes"], ["customers", "customer.routes"],
@@ -169,10 +177,12 @@ stub("middlewares/upload.js", { single: () => (req, res, next) => next(), array:
     });
     check("Giao diện: tất cả PASS", uiCode === 0, uiCode);
 
-    // Kiểm kê không sửa tồn kho (ngoài 1 lần test giả bán hàng CPU-001 -1)
+    // Kiểm kê chỉ sửa tồn kho khi "Cân bằng kho"; giao diện cân bằng rồi hoàn tác -> như cũ (ngoài 1 lần giả bán hàng CPU-001 -1)
     const stockAfter = (await pool.query("SELECT sku, stock FROM products ORDER BY sku"))[0];
     const expect = stockBefore.map((x) => `${x.sku}:${x.sku === "CPU-001" ? x.stock - 1 : x.stock}`).join(",");
-    check("Tồn kho trên app không bị kiểm kê sửa", stockAfter.map((x) => `${x.sku}:${x.stock}`).join(",") === expect, { stockAfter, expect });
+    check("Tồn kho trên app như cũ (cân bằng kho rồi hoàn tác)", stockAfter.map((x) => `${x.sku}:${x.stock}`).join(",") === expect, { stockAfter, expect });
+    const [stm] = await pool.query("SELECT product_sku AS sku, SUM(change_qty) AS n, COUNT(*) AS c FROM stock_movements WHERE type = 'STOCKTAKE' GROUP BY product_sku ORDER BY product_sku");
+    check("Thẻ kho: VGA-001, VGA-009 mỗi mã 2 dòng 'Kiểm kê' (cân bằng + hoàn tác), cộng lại 0", stm.length === 2 && stm.every((m) => Number(m.n) === 0 && Number(m.c) === 2) && stm.map((m) => m.sku).join(",") === "VGA-001,VGA-009", stm);
     if (realConfigBefore !== null) check("lan-config.json THẬT không bị đổi", fs.readFileSync(REAL_CONFIG, "utf8") === realConfigBefore);
     check("Thư mục backups / uploads THẬT không bị đụng", snapDir(path.join(ROOT, "backups")) === realBackupsBefore && snapDir(path.join(ROOT, "uploads")) === realUploadsBefore);
     code = results.every((x) => x.ok) ? 0 : 1;

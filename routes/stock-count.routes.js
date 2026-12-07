@@ -16,5 +16,8 @@ router.post("/:id/items/:itemId/settle", ctrl.settleItem);
 router.post("/:id/resnapshot", ctrl.resnapshot);
 router.post("/:id/finish", ctrl.finish);
 router.post("/:id/reopen", ctrl.reopen);
+router.post("/:id/serials", ctrl.scanSerials);
+router.post("/:id/balance", ctrl.balance);
+router.post("/:id/unbalance", ctrl.unbalance);
 
 module.exports = router;

@@ -545,6 +545,187 @@ app.whenReady().then(async () => {
     await shot("kk-12-list-1100");
     win.setSize(W, H);
 
+    // ---------- 15. Serial + cân bằng kho ----------
+    phase = "15-Serial";
+    await T("/t/serials", { sku: "VGA-001", serials: ["VGA1-SN1", "VGA1-SN2", "VGA1-SN3"] });
+    await T("/t/serials", { sku: "VGA-002", serials: ["OLD-SN"], status: "SOLD" });
+    const k3 = await srv("", "POST", { title: "Kiểm serial VGA", categories: ["VGA"] });
+    check("Phiếu VGA (máy khác lập) hiện trong danh sách", await waitFor(`!!document.querySelector('[data-kk-open="${k3.id}"]')`, 6000), k3);
+    await click(`[data-kk-open="${k3.id}"]`);
+    await waitFor(`!document.getElementById("kk-detail-view").hidden && document.querySelectorAll("#kk-items tr.kk-row").length === 2`, 5000);
+    let c3 = await srv(`/${k3.id}`);
+    const vid = (sku) => c3.items.find((x) => x.sku === sku)?.id;
+    const v1 = vid("VGA-001");
+    const v2 = vid("VGA-002");
+    const chip = (id) => text(`tr[data-id="${id}"] .kk-sn`);
+    const chipIs = (id, cls) => js(`!!document.querySelector('tr[data-id="${id}"] .kk-sn')?.classList.contains(${S(cls)})`);
+    check("Mã có serial trong kho: nút 'S/N 0/3' ở tên hàng", (await chip(v1)) === "S/N 0/3", await chip(v1));
+    check("  ... mã không có serial trong kho: không có nút S/N", (await count(`tr[data-id="${v2}"] .kk-sn`)) === 0);
+
+    await click(`tr[data-id="${v1}"] .kk-sn`);
+    check(
+      "Bấm S/N -> hộp serial: 3 serial chưa thấy, có ô quét",
+      (await waitFor(`!document.getElementById("kk-sn-modal").hidden && document.querySelectorAll("#kk-sn-list .kk-sn-row.wait").length === 3`, 3000)) && (await shown("#kk-sn-input")),
+    );
+    await click('#kk-sn-list [data-kk-sn-tick="VGA1-SN1"]');
+    check(
+      "Tích VGA1-SN1 -> đã thấy, Thực tế = 1 (máy chủ + ô số)",
+      (await waitSaved(k3.id, v1, "counted_qty", 1)) &&
+        (await waitFor(`document.querySelector('.kk-qty[data-id="${v1}"]').value === "1" && document.querySelectorAll("#kk-sn-list .kk-sn-row.ok").length === 1`, 3000)),
+    );
+    check("  ... nút S/N thành 1/3, màu vàng (còn chưa thấy)", (await chip(v1)) === "S/N 1/3" && (await chipIs(v1, "warn")), await chip(v1));
+    await click("#kk-sn-input");
+    await type("VGA1-SN2");
+    await key("Return");
+    check(
+      "Quét VGA1-SN2 trong hộp -> báo đã thấy, Thực tế = 2, ô quét trống để quét tiếp",
+      (await waitSaved(k3.id, v1, "counted_qty", 2)) && (await waitFor(`/đã thấy/.test(document.getElementById("kk-sn-msg").textContent) && document.getElementById("kk-sn-input").value === ""`, 3000)),
+      await text("#kk-sn-msg"),
+    );
+    await type("LA-001");
+    await key("Return");
+    check(
+      "Quét serial lạ LA-001 -> báo serial lạ, tính thừa, Thực tế = 3",
+      (await waitSaved(k3.id, v1, "counted_qty", 3)) && (await waitFor(`/serial lạ/.test(document.getElementById("kk-sn-msg").textContent) && document.querySelectorAll("#kk-sn-list .kk-sn-row.extra").length === 1`, 3000)),
+      await text("#kk-sn-msg"),
+    );
+    check("  ... nút S/N '2/3 · +1 lạ', màu đỏ", (await chip(v1)) === "S/N 2/3 · +1 lạ" && (await chipIs(v1, "bad")), await chip(v1));
+    await shot("kk-13-serial");
+    await click('#kk-sn-list [data-kk-sn-untick="LA-001"]');
+    check("Bỏ serial lạ (quét nhầm) -> Thực tế về 2", (await waitSaved(k3.id, v1, "counted_qty", 2)) && (await waitFor(`document.querySelectorAll("#kk-sn-list .kk-sn-row.extra").length === 0`, 3000)));
+    await key("Escape");
+    check("Esc đóng hộp serial", await waitFor(`document.getElementById("kk-sn-modal").hidden`, 2000));
+    await click("#kk-q");
+    await type("sn3");
+    check("Tìm theo serial (sn3) -> ra VGA-001", await waitFor(`document.querySelectorAll("#kk-items tr.kk-row").length === 1 && document.querySelector("#kk-items tr.kk-row .kk-sku").textContent === "VGA-001"`, 2000));
+    await js(`(() => { const q = document.getElementById("kk-q"); q.value = ""; q.dispatchEvent(new Event("input")); return true; })()`);
+    await waitFor(`document.querySelectorAll("#kk-items tr.kk-row").length === 2`, 2000);
+
+    phase = "15-Quét cả phiếu";
+    await click("#kk-scan");
+    check("Nút 'Quét serial' -> hộp quét, con trỏ ở ô quét", await waitFor(`!document.getElementById("kk-scan-modal").hidden && document.activeElement?.id === "kk-scan-input"`, 3000));
+    await type("OLD-SN");
+    await key("Return");
+    check(
+      "Quét OLD-SN (đã bán, của VGA-002) -> serial lạ tính thừa cho VGA-002",
+      (await waitFor(`(document.querySelector("#kk-scan-log li.warn")?.textContent || "").includes("VGA-002")`, 4000)) && (await waitSaved(k3.id, v2, "counted_qty", 1)),
+      await text("#kk-scan-log"),
+    );
+    await type("KHONG-CO-SN");
+    await key("Return");
+    check("Quét serial không có trên app -> báo đỏ + ô chọn mã hàng", await waitFor(`!!document.querySelector('#kk-scan-log li.bad .kk-scan-assign[data-serial="KHONG-CO-SN"]')`, 4000));
+    await click("#kk-scan-log .kk-scan-assign input");
+    await type("VGA-009");
+    await js(`document.querySelector("#kk-scan-log .kk-scan-assign").requestSubmit(); true`);
+    check(
+      "Gõ mã VGA-009 cho serial đó -> thêm VGA-009 (tồn 0) vào phiếu, tính thừa",
+      await waitFor(`!document.querySelector("#kk-scan-log .kk-scan-assign") && document.querySelectorAll("#kk-items tr.kk-row").length === 3`, 6000),
+      await text("#kk-scan-log"),
+    );
+    c3 = await srv(`/${k3.id}`);
+    const v9 = vid("VGA-009");
+    check(
+      "  ... máy chủ: VGA-009 Thực tế 1, serial KHONG-CO-SN lạ",
+      c3.items.find((x) => x.id === v9)?.counted_qty === 1 && c3.serials.some((s) => s.serial === "KHONG-CO-SN" && s.item_id === v9 && s.state === "found" && !s.on_app),
+      c3.serials,
+    );
+    await js(`document.querySelector(".kk-scan-paste").open = true; document.getElementById("kk-scan-text").value = "VGA1-SN1\\nOLD-SN\\n"; true`);
+    await click("#kk-scan-paste-ok");
+    check(
+      "Dán 2 serial đã quét -> tổng: quét 4, lạ 2, quét trùng 2",
+      await waitFor(`(() => { const t = document.getElementById("kk-scan-sum").textContent; return /Đã quét 4/.test(t) && /lạ 2/.test(t) && /quét trùng 2/.test(t); })()`, 4000),
+      await text("#kk-scan-sum"),
+    );
+    await shot("kk-14-scan");
+    await key("Escape");
+    check("Esc đóng hộp quét", await waitFor(`document.getElementById("kk-scan-modal").hidden`, 2000));
+
+    phase = "15-Chốt + cân bằng";
+    await click("#kk-finish");
+    const finMsg = (await confirmOpen()) ? await text(".qv-confirm-overlay") : "";
+    check("Chốt: báo 1 serial chưa thấy sẽ ghi 'không thấy', nhắc Cân bằng kho", /1 serial chưa thấy/.test(finMsg) && /Cân bằng kho/.test(finMsg), finMsg);
+    await confirmClick(true);
+    await waitFor(`document.getElementById("kk-d-badge").textContent.includes("Đã chốt")`, 4000);
+    await dismissAlert();
+    check(
+      "Đã chốt: hiện 'Cân bằng kho' + 'Mở lại phiếu'; S/N VGA-001 ghi 1 không thấy",
+      (await shown("#kk-balance")) && (await shown("#kk-reopen")) && (await chip(v1)) === "S/N 2/3 · 1 không thấy",
+      await chip(v1),
+    );
+    await click("#kk-balance");
+    await waitFor(`!document.getElementById("kk-bal-modal").hidden`, 4000);
+    const bal = await js(`({ rows: [...document.querySelectorAll("#kk-bal-body tbody tr")].map((tr) => tr.textContent.replace(/\\s+/g, " ").trim()),
+      checked: document.querySelectorAll("#kk-bal-body [data-kk-bal]:checked").length, btn: document.getElementById("kk-bal-ok").textContent.trim() })`);
+    check(
+      "Hộp cân bằng: VGA-001 3 → 2 mất 1 serial; VGA-009 0 → 1 thêm 1 serial; VGA-002 (khớp) không có",
+      bal.rows.length === 2 && /VGA-001.*3 → 2.*mất 1/.test(bal.rows[0]) && /VGA-009.*0 → 1.*thêm 1/.test(bal.rows[1]) && bal.checked === 2 && bal.btn === "Cân bằng 2 mã",
+      bal,
+    );
+    await shot("kk-15-balance");
+    await js(`document.querySelector('#kk-bal-body [data-kk-bal="${v9}"]').click(); true`);
+    check("  ... bỏ chọn 1 mã -> nút 'Cân bằng 1 mã'", (await text("#kk-bal-ok")) === "Cân bằng 1 mã");
+    await js(`document.getElementById("kk-bal-all").click(); true`);
+    check("  ... chọn tất cả -> 'Cân bằng 2 mã'", (await text("#kk-bal-ok")) === "Cân bằng 2 mã");
+    await click("#kk-bal-ok");
+    const balA = await waitAlert(/Đã cân bằng kho 2 mã/);
+    check("Cân bằng -> báo xong (2 mã, 1 serial mất, thêm 1 serial)", balA.ok && /1 serial đánh dấu mất/.test(balA.t) && /thêm 1 serial/.test(balA.t), balA.t);
+    const stockOf = async (sku) => (await T("/t/stock")).find((x) => x.sku === sku)?.stock;
+    const serialOf = async (sn) => (await T("/t/serials")).find((x) => x.serial === sn);
+    check("  ... tồn kho: VGA-001 3 → 2, VGA-009 0 → 1, VGA-002 giữ 1", (await stockOf("VGA-001")) === 2 && (await stockOf("VGA-009")) === 1 && (await stockOf("VGA-002")) === 1);
+    check(
+      "  ... serial: VGA1-SN3 mất, KHONG-CO-SN vào kho VGA-009, OLD-SN vẫn đã bán",
+      (await serialOf("VGA1-SN3"))?.status === "LOST" && (await serialOf("KHONG-CO-SN"))?.sku === "VGA-009" && (await serialOf("KHONG-CO-SN"))?.status === "IN_STOCK" && (await serialOf("OLD-SN"))?.status === "SOLD",
+    );
+    const head = await js(`({ reo: document.getElementById("kk-reopen").hidden, bal: document.getElementById("kk-balance").hidden, unb: document.getElementById("kk-unbalance").hidden,
+      del: document.getElementById("kk-delete").disabled, meta: document.getElementById("kk-d-meta").textContent, diff: document.querySelector('tr[data-id="${v1}"] .kk-c-diff').textContent,
+      foot: document.getElementById("kk-foot").textContent })`);
+    check(
+      "  ... ẩn 'Mở lại' + 'Cân bằng kho', menu có 'Hoàn tác', khóa 'Xóa phiếu'; ghi 'Cân bằng kho lúc', cột Lệch ghi đã cân bằng",
+      head.reo && head.bal && !head.unb && head.del && /Cân bằng kho lúc/.test(head.meta) && /đã cân bằng kho .1/.test(head.diff) && /Hoàn tác cân bằng kho/.test(head.foot),
+      head,
+    );
+    await installStubs();
+    const nPrint = await js(`window.__printed.length`);
+    await click("#kk-report-print");
+    await waitFor(`window.__printed.length > ${nPrint}`, 4000);
+    const rep = await lastPrint();
+    check(
+      "Báo cáo in: có 'Serial không thấy' (VGA1-SN3), 'Serial lạ' (KHONG-CO-SN, OLD-SN), giờ cân bằng kho",
+      /Serial không thấy/.test(rep) && rep.includes("VGA1-SN3") && /Serial lạ/.test(rep) && rep.includes("KHONG-CO-SN") && rep.includes("OLD-SN") && /Đã cân bằng kho lúc/.test(rep),
+    );
+    await click("#kk-back");
+    check("Danh sách: phiếu ghi 'đã cân bằng kho'", await waitFor(`!!document.querySelector('[data-kk-open="${k3.id}"] .kk-bal-tag')`, 4000));
+    await click(`[data-kk-open="${k3.id}"]`);
+    await waitFor(`!document.getElementById("kk-detail-view").hidden && document.querySelectorAll("#kk-items tr.kk-row").length === 3`, 4000);
+
+    phase = "15-Hoàn tác";
+    await click("#kk-more");
+    await click("#kk-unbalance");
+    check("Hoàn tác cân bằng kho: hỏi trước", (await confirmOpen()) && /Hoàn tác cân bằng kho\?/.test(await text(".qv-confirm-overlay .qv-confirm-title")));
+    await confirmClick(true);
+    const unA = await waitAlert(/Đã hoàn tác cân bằng kho 2 mã/);
+    check("  ... báo đã hoàn tác 2 mã", unA.ok, unA.t);
+    check(
+      "  ... tồn kho + serial trở về như trước",
+      (await stockOf("VGA-001")) === 3 && (await stockOf("VGA-009")) === 0 && (await serialOf("VGA1-SN3"))?.status === "IN_STOCK" && !(await serialOf("KHONG-CO-SN")),
+    );
+    check(
+      "  ... hiện lại 'Mở lại phiếu', 'Cân bằng kho'; mở khóa 'Xóa phiếu'",
+      await waitFor(`!document.getElementById("kk-reopen").hidden && !document.getElementById("kk-balance").hidden && document.getElementById("kk-unbalance").hidden && !document.getElementById("kk-delete").disabled`, 3000),
+    );
+    await click("#kk-reopen");
+    check(
+      "Mở lại phiếu: serial không thấy trở về 'chưa thấy' (S/N 2/3)",
+      await waitFor(`document.getElementById("kk-d-badge").textContent.includes("Đang kiểm") && document.querySelector('tr[data-id="${v1}"] .kk-sn')?.textContent.trim() === "S/N 2/3"`, 4000),
+      await chip(v1),
+    );
+    await click("#kk-more");
+    await click("#kk-delete");
+    await confirmOpen();
+    await confirmClick(true);
+    check("Xóa phiếu serial -> về danh sách còn 1 phiếu", await waitFor(`!document.getElementById("kk-list-view").hidden && document.querySelectorAll("#kk-counts tr.kk-count-row").length === 1`, 4000));
+    await dismissAlert();
+
     const boot = consoleErrors.filter((m) => m.startsWith("{0-"));
     check("Không có lỗi console", consoleErrors.length === boot.length, consoleErrors.filter((m) => !boot.includes(m)).slice(0, 6));
     if (boot.length) console.log("  (lúc tải đầu, trước khi trỏ tới máy chủ test:", boot.length, "lỗi - không tính)");
