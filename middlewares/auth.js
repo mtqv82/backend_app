@@ -98,7 +98,8 @@ function mobileLogin(req, res) {
 
 /** Mount tại /api (sau route đăng nhập). */
 // Thẻ <video>/<img>/link tải không gửi được header -> riêng xem/tải file video nhận mã qua ?qv_auth=
-const MEDIA_GET = /^\/video\/(file|preview|thumb)\//;
+// (gồm bản xem trước từng cảnh + bản nháp của video làm theo mẫu)
+const MEDIA_GET = /^\/video\/(?:(?:file|preview|thumb|frame)\/|projects\/\d+\/(?:slots\/\d+\/preview|draft)$)/;
 
 function requireApiAuth(req, res, next) {
   const cred = req.get(HEADER) || (req.method === "GET" && MEDIA_GET.test(req.path) ? String(req.query.qv_auth || "") : "");

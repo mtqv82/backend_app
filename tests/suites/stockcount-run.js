@@ -86,14 +86,20 @@ require.cache[key] = { id: key, filename: key, loaded: true, exports: fakeDb };
       const plan = pv.lines.join("\n").split("\n").filter((l) => /^\s*[+\-!~]\s/.test(l));
       console.log("     Kế hoạch xem trước:\n" + plan.map((l) => "       " + l.trim()).join("\n"));
       const adds = plan.filter((l) => /^\s*\+/.test(l));
-      // File sao lưu cũ chưa có bảng kiểm kê -> tạo cả 3 bảng; bản mới đã có 2 bảng -> chỉ thêm bảng serial + cột mới
-      check("Xem trước: tạo bảng serial kiểm kê (stock_count_serials), bảng kiểm kê cũ thì thêm cột", adds.some((l) => /stock_count_serials/.test(l)), plan);
+      // File sao lưu cũ chưa có bảng kiểm kê -> tạo cả 3 bảng; bản mới đã có 2 bảng -> chỉ thêm bảng serial + cột mới;
+      // database thật đã cập nhật (sao lưu sau khi chạy bản có kiểm kê theo serial) -> đã có sẵn, không cần thêm
+      const [hadSerial] = await admin.query("SELECT 1 FROM information_schema.TABLES WHERE TABLE_SCHEMA = ? AND TABLE_NAME = 'stock_count_serials'", [REALS]);
+      check(
+        `Xem trước: tạo bảng serial kiểm kê (stock_count_serials)${hadSerial.length ? " — bản sao lưu đã có sẵn" : ""}, bảng kiểm kê cũ thì thêm cột`,
+        hadSerial.length > 0 || adds.some((l) => /stock_count_serials/.test(l)),
+        plan,
+      );
       check("Xem trước: không xóa gì (-), không mục cần sửa tay (!)", !plan.some((l) => /^\s*[-!]/.test(l)), plan);
       // dòng store_settings id = 1 chỉ thiếu vì test bỏ hết dữ liệu (database thật đã có dòng này).
       // customers.phone: database thật cũ bắt buộc có SĐT -> cho phép để trống (bán ghi nợ cho khách không SĐT)
       check(
         "Xem trước: chỉ thêm bảng / cột mới (kiểm kê, dịch vụ / phiếu sửa, sổ quỹ), cho SĐT khách để trống, không đụng bảng khác",
-        adds.every((l) => /stock_count|bảng services|bảng repair_tickets|invoice_details\.is_service|bảng cash_entries|bảng sales_returns|customers\.phone: cho phép để trống/.test(l) || /store_settings: thêm dòng/.test(l)),
+        adds.every((l) => /stock_count|bảng services|bảng repair_tickets|invoice_details\.is_service|bảng cash_entries|bảng sales_returns|bảng video_|customers\.phone: cho phép để trống/.test(l) || /store_settings: thêm dòng/.test(l)),
         adds,
       );
 

@@ -13,7 +13,7 @@ const claude = require("../services/ai-claude");
 const openai = require("../services/ai-openai");
 const images = require("../services/ai-images");
 const fb = require("../services/facebook");
-const { SYSTEM } = require("../services/ai-prompt");
+const { SYSTEM, AiError } = require("../services/ai-prompt");
 
 const CONFIG_PATH = path.join(__dirname, "..", "..", "lan-config.json");
 const PROVIDERS = { claude, openai };
@@ -256,6 +256,38 @@ async function streamAnswer(req, res, opts) {
   res.end();
 }
 
+/**
+ * Chạy AI cho việc chạy nền (không stream ra trình duyệt), vd phân tích video mẫu (services/video-analyze.js).
+ * Giống streamAnswer: bên chính lỗi / hết tiền / quá tải thì tự chuyển bên kia, cộng chi phí ước tính.
+ * opts: { history, system, tools, exec, labelOf, maxRounds, onEvent?(ev), signal (AbortSignal) }
+ * -> { provider, model, usage, cost }; lỗi cả 2 bên -> AiError (thông báo tiếng Việt)
+ */
+async function runAi({ onEvent = () => {}, signal, ...runOpts }) {
+  const conf = aiConf();
+  const other = conf.primary === "claude" ? "openai" : "claude";
+  const order = !hasKey(conf.primary, conf) && hasKey(other, conf) ? [other] : [conf.primary];
+  if (conf.failover && order[0] === conf.primary && hasKey(other, conf)) order.push(other);
+  const errors = [];
+  for (let i = 0; i < order.length; i++) {
+    const p = order[i];
+    if (p === "openai" && !conf.openai.api_key) {
+      errors.push(`${NAMES[p]}: chưa có API key`);
+      continue;
+    }
+    if (i > 0) onEvent({ t: "switch", provider: p, d: `${errors[errors.length - 1]} → chuyển sang ${NAMES[p]}.` });
+    try {
+      const r = await PROVIDERS[p].run({ conf: conf[p], send: onEvent, ctx: { mask: conf.mask_customers, signal }, signal, ...runOpts });
+      addSpent(p, r.cost);
+      return { provider: p, ...r };
+    } catch (err) {
+      if (signal?.aborted) throw err;
+      errors.push(`${NAMES[p]}: ${err.message}`);
+    }
+  }
+  const hint = !hasKey("claude", conf) && !hasKey("openai", conf) ? " Vào Trợ lý AI → API key & cài đặt để nhập key." : "";
+  throw new AiError(errors.join(" | ") + hint);
+}
+
 exports.chat = async (req, res) => {
   const history = cleanHistory(req.body?.messages);
   if (!history) return res.status(400).json({ error: "Thiếu câu hỏi." });
@@ -274,6 +306,7 @@ function aiSummary() {
 }
 
 exports.streamAnswer = streamAnswer;
+exports.runAi = runAi;
 exports.aiSummary = aiSummary;
 exports.aiConf = aiConf;
 exports.saveAiConf = saveAiConf;

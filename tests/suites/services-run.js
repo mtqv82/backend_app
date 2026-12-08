@@ -104,7 +104,7 @@ const ymd = (d) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate(
       check("Xem trước: không xóa gì (-), không mục cần sửa tay (!)", !plan.some((l) => /^\s*[-!]/.test(l)), plan);
       check(
         "Xem trước: chỉ thêm bảng / cột mới của tính năng (kiểm kê, dịch vụ, sửa chữa, sổ quỹ) + nới customers.phone",
-        adds.every((l) => /stock_count|services|repair_tickets|is_service|cash_entries|sales_returns|store_settings: thêm dòng|customers\.phone: cho phép để trống/.test(l)),
+        adds.every((l) => /stock_count|services|repair_tickets|is_service|cash_entries|sales_returns|bảng video_|store_settings: thêm dòng|customers\.phone: cho phép để trống/.test(l)),
         adds,
       );
       const ap = await capture(() => sync.syncSchema({ apply: true, db: REALS, auto: true, noBackup: true }));

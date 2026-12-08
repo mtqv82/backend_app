@@ -104,9 +104,23 @@ exports.thumb = wrap(async (req, res) => {
   res.sendFile(p, { headers: { "Cache-Control": "max-age=86400" } });
 });
 
+// 1 khung hình ở giây ?t= (ảnh "cảnh mẫu" của mẫu do AI phân tích video mẫu). ?w= cạnh dài (mặc định 360)
+exports.frame = wrap(async (req, res) => {
+  const kind = KIND(req.params.kind);
+  if (kind !== "goc" && kind !== "xuat") throw new video.VideoError("Loại file không hợp lệ.");
+  const p = await video.frameAt(kind, req.params.name, req.query.t, req.query.w);
+  res.sendFile(p, { headers: { "Cache-Control": "max-age=86400" } });
+});
+
 exports.remove = wrap(async (req, res) => {
   const kind = KIND(req.params.kind);
   if (!kind) throw new video.VideoError("Loại file không hợp lệ.");
+  // Video gốc / nhạc đang dùng trong mẫu hoặc dự án làm theo mẫu: không cho xóa (dự án sẽ hỏng)
+  const used = await require("../services/video-template").fileUsage(kind, req.params.name);
+  if (used.length) {
+    const more = used.length > 3 ? ` và ${used.length - 3} chỗ khác` : "";
+    throw new video.VideoError(`File đang dùng trong ${used.slice(0, 3).join(", ")}${more}. Đổi sang file khác ở đó trước rồi mới xóa.`);
+  }
   video.remove(kind, req.params.name);
   res.json({ ok: true });
 });

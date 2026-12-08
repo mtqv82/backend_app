@@ -46,6 +46,7 @@ const SUITES = [
   { name: "stockcount", file: "stockcount-run.js", args: (c) => [ROOT, ...c.dumpArg], db: true },
   { name: "services", file: "services-run.js", args: (c) => [ROOT, ...c.dumpArg], db: true },
   { name: "cashbook", file: "cashbook-run.js", args: (c) => [ROOT, ...c.dumpArg], db: true },
+  { name: "video", file: "video-run.js", args: (c) => [ROOT, ...c.dumpArg], db: true },
   { name: "backup", file: "backup-run.js", args: (c) => [ROOT, c.out, ...(BACKEND_ONLY ? ["--no-ui"] : [])], db: true, ui: "optional" },
   { name: "fbpost", file: "fbpost-run.js", args: (c) => [ROOT, c.out, ...(BACKEND_ONLY ? ["--no-ui"] : [])], db: true, ui: "optional" },
   { name: "cost", file: "cost-run.js", args: (c) => [ROOT, c.out], db: true, ui: true },
@@ -55,6 +56,7 @@ const SUITES = [
   { name: "stockcount-ui", file: "stockcount-ui-run.js", args: (c) => [ROOT, c.out], db: true, ui: true },
   { name: "services-ui", file: "services-ui-run.js", args: (c) => [ROOT, c.out], db: true, ui: true },
   { name: "cashbook-ui", file: "cashbook-ui-run.js", args: (c) => [ROOT, c.out], db: true, ui: true },
+  { name: "video-ui", file: "video-ui-run.js", args: (c) => [ROOT, c.out], db: true, ui: true },
 ];
 
 const sec = (ms) => (ms >= MIN ? `${Math.floor(ms / MIN)}m${String(Math.round((ms % MIN) / 1000)).padStart(2, "0")}s` : `${(ms / 1000).toFixed(1)}s`);
@@ -275,7 +277,7 @@ function runSuite(s, ctx) {
     if (list.some((s) => s.db)) {
       ctx.db = await startDb(tmp);
       console.log(`MariaDB test: cổng ${ctx.db.port}, dữ liệu tạm (không phải MySQL thật). Chương trình: ${BIN}`);
-      if (list.some((s) => ["stockcount", "services", "cashbook"].includes(s.name))) {
+      if (list.some((s) => ["stockcount", "services", "cashbook", "video"].includes(s.name))) {
         ctx.dump = findDump();
         console.log(ctx.dump ? `Thử đồng bộ trên cấu trúc database thật lấy từ ${ctx.dump} (chỉ cấu trúc, bỏ dữ liệu)` : "Không có file sao lưu .sql: bỏ phần thử trên cấu trúc database thật");
       }

@@ -16,9 +16,97 @@ const AUDIO_EXT = /\.(mp3|m4a|aac|wav|ogg|opus|flac|wma)$/i;
 const PLAYABLE = new Set(["h264", "vp8", "vp9", "av1"]); // trình duyệt phát thẳng được
 const FONT = process.env.QV_VIDEO_FONT || "C:\\Windows\\Fonts\\arialbd.ttf";
 const LOGO = path.join(ROOT, "src", "assets", "logo.png");
-const MAX_CLIPS = 30;
-const MAX_TEXTS = 8;
+const MAX_CLIPS = 60; // video làm theo mẫu cắt nhanh có thể vài chục cảnh
+const MAX_TEXTS = 60;
 const ASPECTS = { "16:9": [16, 9], "9:16": [9, 16], "1:1": [1, 1], "4:5": [4, 5] };
+// Chuyển cảnh giữa các đoạn (FFmpeg xfade, 2 đoạn chồng lên nhau d giây). mix = đổi kiểu lần lượt
+const TRANS = { fade: "fade", black: "fadeblack", white: "fadewhite", slide: "slideleft", up: "slideup", zoom: "zoomin" };
+const TRANS_MIX = ["slideleft", "zoomin", "slideup", "fade"];
+// Chuyển động chậm trong 1 đoạn (máy đứng yên trông như đang đẩy vào / lia): in / out = zoom vào / ra, left / right = lia
+const MOTIONS = ["in", "out", "left", "right"];
+const MOTION_ZOOM = 0.1; // zoom thêm 10% trong cả đoạn
+// Chữ: fade = hiện dần, up = trượt lên + hiện dần (cả 2 mờ dần khi hết, nếu chữ hết trước cuối video)
+const ANIMS = ["fade", "up"];
+
+/**
+ * Chuyển cảnh thực tế giữa các đoạn dài `lens` giây: { type, ds } (ds[k] = số giây chồng giữa đoạn k và k+1, 0 = cắt thẳng).
+ * Mỗi chỗ nối chồng tối đa 1/3 đoạn ngắn hơn (đoạn giữa còn ít nhất 1/3 không bị chồng); dưới 0,1 giây thì cắt thẳng.
+ */
+function transPlan(lens, trans) {
+  const type = trans && (TRANS[trans.type] || trans.type === "mix") ? trans.type : "none";
+  const ds = lens.slice(1).map(() => 0);
+  if (type === "none") return { type, ds };
+  const want = clamp(num(trans.dur, 0.4), 0.2, 1);
+  for (let k = 0; k < ds.length; k++) {
+    const d = Math.floor(Math.min(want, lens[k] / 3, lens[k + 1] / 3) * 100) / 100;
+    ds[k] = d >= 0.1 ? d : 0;
+  }
+  return { type, ds };
+}
+
+/**
+ * Zoom / lia chậm trong 1 đoạn dài dur giây (30 hình / giây): filter perspective nội suy dưới 1 điểm ảnh -> chuyển động mượt,
+ * không giật như zoompan. Khung lấy luôn nằm trong hình (không lộ viền đen).
+ */
+function motionFilter(motion, dur) {
+  const n = Math.max(1, Math.round(dur * 30) - 1);
+  const P = `min(1,in/${n})`;
+  let x0;
+  let y0;
+  let ww;
+  let hh;
+  if (motion === "in" || motion === "out") {
+    const z = `(1+${MOTION_ZOOM}*${motion === "in" ? P : `(1-${P})`})`;
+    ww = `W/${z}`;
+    hh = `H/${z}`;
+    x0 = `(W-${ww})/2`;
+    y0 = `(H-${hh})/2`;
+  } else {
+    const z = (1 + MOTION_ZOOM * 1.2).toFixed(2);
+    ww = `W/${z}`;
+    hh = `H/${z}`;
+    x0 = `(W-${ww})*${motion === "right" ? P : `(1-${P})`}`;
+    y0 = `(H-${hh})/2`;
+  }
+  const c = (x, y) => [`'${x}'`, `'${y}'`];
+  const [a, b] = c(x0, y0);
+  const [e, f] = c(`${x0}+${ww}`, y0);
+  const [g, h] = c(x0, `${y0}+${hh}`);
+  const [i, j] = c(`${x0}+${ww}`, `${y0}+${hh}`);
+  return `perspective=x0=${a}:y0=${b}:x1=${e}:y1=${f}:x2=${g}:y2=${h}:x3=${i}:y3=${j}:interpolation=cubic:eval=frame,format=yuv420p`;
+}
+
+/**
+ * Nối các đoạn hình vs[] + tiếng as[] (dài lens giây) theo kế hoạch chuyển cảnh plan -> nhãn ra [vOut] [aOut].
+ * Không có chuyển cảnh: concat như cũ. Có: xfade (hình) + acrossfade (tiếng) từng chỗ nối; chỗ nối d = 0 thì concat 2 đoạn.
+ */
+function joinGraph(vs, as, lens, plan, vOut, aOut) {
+  const n = vs.length;
+  if (n < 2 || !plan || !plan.ds.some((d) => d > 0)) {
+    return [`${vs.map((v, i) => `[${v}][${as[i]}]`).join("")}concat=n=${n}:v=1:a=1[${vOut}][${aOut}]`];
+  }
+  const g = [];
+  let cv = vs[0];
+  let ca = as[0];
+  let acc = lens[0];
+  let used = 0;
+  for (let k = 1; k < n; k++) {
+    const d = plan.ds[k - 1];
+    const ov = k === n - 1 ? vOut : `xv${k}`;
+    const oa = k === n - 1 ? aOut : `xa${k}`;
+    if (d > 0) {
+      const tr = plan.type === "mix" ? TRANS_MIX[used++ % TRANS_MIX.length] : TRANS[plan.type];
+      g.push(`[${cv}][${vs[k]}]xfade=transition=${tr}:duration=${d.toFixed(3)}:offset=${(acc - d).toFixed(3)}[${ov}]`, `[${ca}][${as[k]}]acrossfade=d=${d.toFixed(3)}[${oa}]`);
+      acc += lens[k] - d;
+    } else {
+      g.push(`[${cv}][${vs[k]}]concat=n=2:v=1:a=0[${ov}]`, `[${ca}][${as[k]}]concat=n=2:v=0:a=1[${oa}]`);
+      acc += lens[k];
+    }
+    cv = ov;
+    ca = oa;
+  }
+  return g;
+}
 
 class VideoError extends Error {}
 const fail = (msg) => {
@@ -201,6 +289,36 @@ const self = {
     return "preparing";
   },
 
+  /**
+   * Ảnh 1 khung hình ở giây t (vừa khung size x size), lưu sẵn trong .cache\khung -> đường dẫn file JPEG.
+   * Dùng cho ảnh "cảnh mẫu" của mẫu do AI phân tích (mỗi cảnh: 1 khung trong video mẫu).
+   */
+  async frameAt(kind, name, t, size = 360) {
+    const info = await self.info(kind, name);
+    if (!info.width) fail("File này không có hình.");
+    // Làm tròn XUỐNG 0,1 giây và chừa 0,2 giây cuối: tua tới đúng hết video thì FFmpeg không ra khung nào
+    const at = Math.floor(clamp(num(t), 0, Math.max(0, (info.duration || 0) - 0.2)) * 10) / 10;
+    const sz = clamp(Math.round(num(size, 360)), 64, 1280);
+    const dir = path.join(self.sub(".cache"), "khung");
+    fs.mkdirSync(dir, { recursive: true });
+    const key = require("crypto").createHash("sha1").update(`${kind}/${name}|${info.size}|${info.mtime}`).digest("hex").slice(0, 16);
+    const out = path.join(dir, `${key}-${at}-${sz}.jpg`);
+    if (fs.existsSync(out)) return out;
+    if (!self.framing.has(out)) {
+      const tmp = out.replace(/\.jpg$/, ".part.jpg");
+      self.framing.set(
+        out,
+        self
+          .run(["-y", "-ss", String(at), "-i", self.filePath(kind, name), "-frames:v", "1", "-vf", `scale=${sz}:${sz}:force_original_aspect_ratio=decrease`, "-q:v", "4", "-f", "image2", tmp])
+          .then(() => fs.renameSync(tmp, out))
+          .finally(() => self.framing.delete(out)),
+      );
+    }
+    await self.framing.get(out);
+    return out;
+  },
+  framing: new Map(), // ảnh khung đang làm -> Promise (nhiều thẻ cùng xin 1 ảnh thì làm 1 lần)
+
   async list() {
     const res = {};
     for (const kind of Object.keys(KINDS)) {
@@ -247,11 +365,14 @@ const self = {
       const start = clamp(num(c.start), 0, Math.max(0, dur - 0.1));
       const end = clamp(num(c.end, dur) || dur, 0, dur || num(c.end));
       if (end - start < 0.2) fail(`Đoạn "${c.file}" quá ngắn (cần ít nhất 0,2 giây).`);
-      clips.push({ file, name: c.file, start, end, dur: end - start, info });
+      clips.push({ file, name: c.file, start, end, dur: end - start, info, motion: MOTIONS.includes(c.motion) ? c.motion : "" });
     }
-    const total = clips.reduce((t, c) => t + c.dur, 0);
+    const trans = transPlan(clips.map((c) => c.dur), s.trans);
+    const total = clips.reduce((t, c) => t + c.dur, 0) - trans.ds.reduce((t, d) => t + d, 0);
 
-    const q = [480, 720, 1080].includes(Number(s.quality)) ? Number(s.quality) : 1080;
+    // preview: bản xem trước 1 cảnh (video làm theo mẫu): 480p, nén nhanh. Mọi cảnh cùng thông số -> nối thẳng được (không dựng lại)
+    const preview = s.preview === true;
+    const q = preview ? 480 : [480, 720, 1080].includes(Number(s.quality)) ? Number(s.quality) : 1080;
     let W;
     let H;
     const aspect = ASPECTS[s.aspect] ? s.aspect : "source";
@@ -275,6 +396,7 @@ const self = {
         bg: ["none", "dark", "brand", "light"].includes(t.bg) ? t.bg : "dark",
         from: Math.max(0, num(t.from)),
         to: num(t.to) > 0 ? num(t.to) : 0,
+        anim: ANIMS.includes(t.anim) ? t.anim : "",
       }))
       .filter((t) => t.text && (!t.to || t.to > t.from) && t.from < total)
       .slice(0, MAX_TEXTS);
@@ -288,8 +410,10 @@ const self = {
     }
     const corners = ["tl", "tr", "bl", "br"];
     return {
+      preview,
       clips,
       total,
+      trans,
       W,
       H,
       fit: ["blur", "pad", "crop"].includes(s.fit) ? s.fit : "blur",
@@ -332,11 +456,13 @@ const self = {
           `[bb${i}][ff${i}]overlay=(W-w)/2:(H-h)/2,${base}[v${i}]`,
         );
       }
+      if (c.motion) g.push(`[v${i}]${motionFilter(c.motion, c.dur)}[v${i}m]`);
       const d = c.dur.toFixed(3);
       if (p.keep && c.info.audio) g.push(`[${i}:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,volume=${p.origVol},apad,atrim=0:${d}[a${i}]`);
       else g.push(`anullsrc=r=48000:cl=stereo,atrim=0:${d},aformat=sample_fmts=fltp:channel_layouts=stereo[a${i}]`);
     });
-    g.push(`${p.clips.map((_, i) => `[v${i}][a${i}]`).join("")}concat=n=${p.clips.length}:v=1:a=1[vc][ac]`);
+    const vin = p.clips.map((c, i) => (c.motion ? `v${i}m` : `v${i}`));
+    g.push(...joinGraph(vin, p.clips.map((_, i) => `a${i}`), p.clips.map((c) => c.dur), p.trans, "vc", "ac"));
 
     let v = "vc";
     let a = "ac";
@@ -359,7 +485,7 @@ const self = {
       t.file = `t${i}.txt`;
       t.content = lines.join("\n");
       const pb = Math.round(fs_ * 0.35);
-      const y = t.pos === "top" ? `${topY + pb}` : t.pos === "center" ? "(h-text_h)/2" : `h-text_h-${Math.round(H * 0.09) + pb}`;
+      let y = t.pos === "top" ? `${topY + pb}` : t.pos === "center" ? "(h-text_h)/2" : `h-text_h-${Math.round(H * 0.09) + pb}`;
       const to = t.to ? Math.min(t.to, total) : total + 1;
       const opt = [
         "fontfile=font.ttf",
@@ -370,9 +496,17 @@ const self = {
         "text_align=C",
         `line_spacing=${Math.round(fs_ * 0.25)}`,
         "x=(w-text_w)/2",
-        `y=${y}`,
-        `enable='between(t,${t.from.toFixed(2)},${to.toFixed(2)})'`,
       ];
+      if (t.anim) {
+        // Hiện dần trong A giây (trượt lên: thêm đi lên từ dưới, chậm dần); hết trước cuối video thì mờ dần B giây
+        const len = Math.min(to, total) - t.from;
+        const A = Math.min(t.anim === "up" ? 0.45 : 0.35, len / 3).toFixed(2);
+        const B = t.to && t.to < total - 0.05 ? Math.min(0.25, len / 4).toFixed(2) : "";
+        const k = `clip((t-${t.from.toFixed(2)})/${A},0,1)`;
+        opt.push(`alpha='${k}${B ? `*clip((${to.toFixed(2)}-t)/${B},0,1)` : ""}'`);
+        if (t.anim === "up") y = `(${y})+${Math.round(fs_ * 0.9)}*pow(1-${k},2)`;
+      }
+      opt.push(`y='${y}'`, `enable='between(t,${t.from.toFixed(2)},${to.toFixed(2)})'`);
       if (BG[t.bg]) opt.push("box=1", `boxcolor=${BG[t.bg]}`, `boxborderw=${pb}`);
       else opt.push(`borderw=${Math.max(2, Math.round(fs_ / 14))}`, "bordercolor=0x000000@0.8");
       g.push(`[${v}]drawtext=${opt.join(":")}[vt${i}]`);
@@ -407,8 +541,8 @@ const self = {
     args.push(
       "-filter_complex", g.join(";"),
       "-map", "[vout]", "-map", "[aout]",
-      "-c:v", "libx264", "-preset", "veryfast", "-crf", "21", "-profile:v", "high", "-r", "30",
-      "-c:a", "aac", "-b:a", "160k", "-ar", "48000",
+      "-c:v", "libx264", "-preset", p.preview ? "ultrafast" : "veryfast", "-crf", p.preview ? "28" : "21", "-profile:v", "high", "-r", "30",
+      "-c:a", "aac", "-b:a", p.preview ? "128k" : "160k", "-ar", "48000", "-ac", "2",
       "-movflags", "+faststart",
       "-t", total.toFixed(3),
       "-progress", "pipe:1", "-nostats",
@@ -417,35 +551,55 @@ const self = {
     return { args, total };
   },
 
-  /** Bắt đầu xuất; trả về việc (theo dõi bằng status()) */
-  async render(spec) {
+  /**
+   * Dựng bản đã chuẩn hóa (normalize) ra file `out`: chữ + font chép vào thư mục tạm, chạy FFmpeg, dọn thư mục tạm.
+   * Dùng cho xuất video (render) và bản xem trước từng cảnh (video làm theo mẫu).
+   */
+  async encode(p, out, { signal, onPercent } = {}) {
+    const { args, total } = self.buildArgs(p, out);
+    if (p.texts.length && !fs.existsSync(FONT)) fail(`Không thấy font chữ ${FONT}`);
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "qv-video-"));
+    try {
+      if (p.texts.length) {
+        fs.copyFileSync(FONT, path.join(tmp, "font.ttf"));
+        p.texts.forEach((t) => fs.writeFileSync(path.join(tmp, t.file), t.content, "utf8"));
+      }
+      await self.run(args, {
+        cwd: tmp,
+        signal,
+        onLine: (line) => {
+          const m = /^out_time_(?:us|ms)=(\d+)/.exec(line);
+          if (m && onPercent) onPercent(clamp((Number(m[1]) / 1e6 / total) * 100, 0, 99.5));
+        },
+      });
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+    return total;
+  },
+
+  /**
+   * Bắt đầu xuất; trả về việc (theo dõi bằng status()).
+   * onDone(job): gọi khi xuất xong (vd dự án làm theo mẫu ghi lại tên file đã xuất).
+   * onEnd(job): gọi sau cùng (xong / lỗi / hủy), lúc máy đã rảnh để xuất việc khác (xuất nhiều khung hình nối tiếp).
+   */
+  async render(spec, { onDone, onEnd } = {}) {
     if (self.job) fail("Đang xuất 1 video khác, chờ xong rồi thử lại.");
     const p = await self.normalize(spec);
+    if (p.texts.length && !fs.existsSync(FONT)) fail(`Không thấy font chữ ${FONT}`);
     const outName = self.newName("xuat", `${p.name || "video"}.mp4`, ".mp4");
     const outDir = self.sub("xuat");
     const part = path.join(outDir, outName.replace(/\.mp4$/, ".part.mp4"));
-    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "qv-video-"));
-    const { args, total } = self.buildArgs(p, part);
-    if (p.texts.length) {
-      if (!fs.existsSync(FONT)) fail(`Không thấy font chữ ${FONT}`);
-      fs.copyFileSync(FONT, path.join(tmp, "font.ttf"));
-      p.texts.forEach((t) => fs.writeFileSync(path.join(tmp, t.file), t.content, "utf8"));
-    }
+    const total = p.total / p.speed;
     const ac = new AbortController();
     const job = { id: stamp() + Math.random().toString(36).slice(2, 6), name: outName, total, percent: 0, state: "running", started: Date.now(), ac };
     self.job = job;
     self
-      .run(args, {
-        cwd: tmp,
-        signal: ac.signal,
-        onLine: (line) => {
-          const m = /^out_time_(?:us|ms)=(\d+)/.exec(line);
-          if (m) job.percent = clamp((Number(m[1]) / 1e6 / total) * 100, 0, 99.5);
-        },
-      })
-      .then(() => {
+      .encode(p, part, { signal: ac.signal, onPercent: (v) => (job.percent = v) })
+      .then(async () => {
         fs.renameSync(part, path.join(outDir, outName));
         Object.assign(job, { state: "done", percent: 100 });
+        if (onDone) await Promise.resolve(onDone(job)).catch((e) => console.error(`[Video] Xuất xong nhưng không ghi được kết quả: ${e.message}`));
       })
       .catch((e) => {
         fs.rmSync(part, { force: true });
@@ -454,17 +608,24 @@ const self = {
       })
       .finally(() => {
         job.ended = Date.now();
-        fs.rmSync(tmp, { recursive: true, force: true });
         self.last = job;
         self.job = null;
+        if (onEnd) Promise.resolve().then(() => onEnd(job)).catch((e) => console.error(`[Video] Lỗi sau khi xuất: ${e.message}`));
       });
     return self.status();
   },
   cancel() {
+    // Báo cả việc xuất nối tiếp (nhiều khung hình): bấm Hủy đúng lúc giữa 2 file thì không xuất file tiếp
+    for (const f of self.onCancel) {
+      try {
+        f();
+      } catch {}
+    }
     if (!self.job) return false;
     self.job.ac.abort();
     return true;
   },
+  onCancel: new Set(),
   status() {
     const j = self.job || self.last;
     if (!j) return { state: "idle" };
@@ -517,6 +678,14 @@ function lastError(log) {
 }
 
 self.VideoError = VideoError;
+self.ASPECTS = ASPECTS;
+self.MAX_CLIPS = MAX_CLIPS;
+self.TRANS = TRANS;
+self.MOTIONS = MOTIONS;
+self.ANIMS = ANIMS;
+self.transPlan = transPlan;
+self.joinGraph = joinGraph;
+self._motionFilter = motionFilter;
 self._parseProbe = parseProbe;
 self._wrap = wrap;
 module.exports = self;

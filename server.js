@@ -49,6 +49,7 @@ app.use("/api/products/import", express.json({ limit: "20mb" }));
 app.use("/api/ai/chat", express.json({ limit: "2mb" }));
 app.use("/api/ai/fb", express.json({ limit: "1mb" })); // bài đăng Facebook dài (tối đa 60.000 ký tự tiếng Việt)
 app.use("/api/stock-counts", express.json({ limit: "5mb" })); // nhập file Excel kiểm kê (vài nghìn dòng)
+app.use("/api/video", express.json({ limit: "2mb" })); // mẫu video tối đa 60 cảnh, mỗi cảnh có hướng dẫn quay + chữ
 app.use(express.json());
 
 // Trang quản lý (index.html) chỉ mở được ngay trên máy chủ (127.0.0.1).
