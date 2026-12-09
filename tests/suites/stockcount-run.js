@@ -99,7 +99,7 @@ require.cache[key] = { id: key, filename: key, loaded: true, exports: fakeDb };
       // customers.phone: database thật cũ bắt buộc có SĐT -> cho phép để trống (bán ghi nợ cho khách không SĐT)
       check(
         "Xem trước: chỉ thêm bảng / cột mới (kiểm kê, dịch vụ / phiếu sửa, sổ quỹ), cho SĐT khách để trống, không đụng bảng khác",
-        adds.every((l) => /stock_count|bảng services|bảng repair_tickets|invoice_details\.is_service|bảng cash_entries|bảng sales_returns|bảng video_|customers\.phone: cho phép để trống/.test(l) || /store_settings: thêm dòng/.test(l)),
+        adds.every((l) => /stock_count|bảng services|bảng repair_tickets|invoice_details\.is_service|bảng cash_entries|bảng sales_returns|bảng video_|video_\w+\.\w+ |customers\.phone: cho phép để trống/.test(l) || /store_settings: thêm dòng/.test(l)),
         adds,
       );
 
