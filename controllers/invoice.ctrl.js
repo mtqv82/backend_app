@@ -396,6 +396,27 @@ exports.updateInvoiceField = async (req, res) => {
 
     await connection.beginTransaction();
 
+    // 2a. SỬA NGÀY HÓA ĐƠN: "YYYY-MM-DD HH:mm" (hoặc có chữ T ở giữa); phiếu thu bán hàng trong sổ quỹ đi theo
+    if (field === "created_at") {
+      const m = String(value || "").trim().match(/^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2})(?::(\d{2}))?$/);
+      const d = m && new Date(+m[1], m[2] - 1, +m[3], +m[4], +m[5], +(m[6] || 0));
+      if (!d || d.getFullYear() !== +m[1] || d.getMonth() !== m[2] - 1 || d.getDate() !== +m[3] || +m[4] > 23 || +m[5] > 59) {
+        throw new Error("Ngày giờ không hợp lệ (dạng dd/mm/yyyy hh:mm)");
+      }
+      if (d.getFullYear() < 2000) throw new Error("Ngày không hợp lệ");
+      if (d > new Date()) throw new Error("Không đặt ngày hóa đơn ở tương lai");
+      const when = `${m[1]}-${m[2]}-${m[3]} ${m[4]}:${m[5]}:${m[6] || "00"}`;
+      const [r] = await connection.query(`UPDATE invoices SET created_at = ? WHERE id = ?`, [when, id]);
+      if (!r.affectedRows) throw new Error("Không tìm thấy hóa đơn");
+      await connection.query(
+        `UPDATE cash_entries SET created_at = ? WHERE ref_type = 'invoice' AND ref_id = ? AND kind = 'SALE'`,
+        [when, id]
+      );
+      await connection.commit();
+      cashbook.notify(req);
+      return res.json({ success: true, message: "Đã đổi ngày hóa đơn" });
+    }
+
     // 2. NHÁNH 1: SỬA THÔNG TIN CHUNG CỦA HÓA ĐƠN
     if (allowedInvoiceFields.includes(field)) {
 
