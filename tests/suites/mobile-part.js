@@ -98,7 +98,7 @@ module.exports = async ({ win, js, waitFor, shot, sleep, tap, check, api, dbg, O
   const D = await js(`(() => ({
     hash: location.hash,
     info: document.getElementById('d-info').textContent.replace(/\\s+/g, ' ').trim(),
-    tel: document.querySelector('#d-info .m-call')?.getAttribute('href'),
+    tel: document.querySelector('#d-info .m-act.call')?.getAttribute('href'),
     st: document.querySelector('#d-status .m-st.on')?.dataset.status,
     imgs: [...document.querySelectorAll('#gallery img')].filter((i) => i.naturalWidth > 0).length,
     save: [document.getElementById('btn-save').disabled, document.getElementById('btn-save').textContent.trim()],

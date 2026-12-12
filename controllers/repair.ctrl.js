@@ -1,6 +1,8 @@
 // PHIẾU NHẬN MÁY SỬA (trang "Sửa chữa & Dịch vụ", src/js/services.js)
 // Nhận máy của khách -> in biên nhận -> đang sửa -> sửa xong -> tính tiền ở Bán hàng (hóa đơn có dòng dịch vụ,
 // checkout.ctrl.js gắn hóa đơn vào phiếu và chuyển "Đã trả máy") hoặc trả máy không tính tiền.
+const fs = require("fs");
+const path = require("path");
 const db = require("../config/db");
 const { readMoney } = require("./service.ctrl");
 
@@ -19,6 +21,18 @@ const notify = (req, id) =>
 const iso = (d) => (d instanceof Date ? d.toISOString() : d || null);
 const ymd = (d) => (d instanceof Date ? `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}` : d || null);
 
+const IMG_DIR = path.join(__dirname, "../../uploads/repairs");
+const parseImages = (v) => {
+  try {
+    const a = typeof v === "string" ? JSON.parse(v) : v;
+    return Array.isArray(a) ? a.filter((x) => typeof x === "string") : [];
+  } catch {
+    return [];
+  }
+};
+const dropFiles = (names) =>
+  Promise.all(names.map((n) => fs.promises.rm(path.join(IMG_DIR, path.basename(n)), { force: true }).catch(() => {})));
+
 const out = (r) => ({
   id: r.id,
   code: r.code,
@@ -36,6 +50,7 @@ const out = (r) => ({
   work_note: r.work_note || "",
   status: r.status,
   invoice_id: r.invoice_id || null,
+  images: parseImages(r.image_urls),
   invoice_total: r.invoice_total === null || r.invoice_total === undefined ? null : Number(r.invoice_total),
   received_at: iso(r.received_at),
   done_at: iso(r.done_at),
@@ -242,10 +257,71 @@ exports.remove = async (req, res) => {
     if (!cur) return fail(res, 404, "Không tìm thấy phiếu sửa");
     if (cur.invoice_id) return fail(res, 409, `Phiếu đã tính tiền ở hóa đơn #${cur.invoice_id}, không xóa được.`);
     await db.query("DELETE FROM repair_tickets WHERE id = ?", [id]);
+    await dropFiles(parseImages(cur.image_urls));
     notify(req, id);
     res.json({ ok: true });
   } catch (err) {
     res.status(500).json({ error: err.message });
+  }
+};
+
+// POST /api/repairs/:id/images (multipart, trường "image")
+exports.addImage = async (req, res) => {
+  if (!req.file) return fail(res, 400, "Không tìm thấy file ảnh!");
+  const dropMine = () => dropFiles([req.file.filename]);
+  const id = toId(req.params.id);
+  const conn = await db.getConnection();
+  try {
+    await conn.beginTransaction();
+    const cur = id && (await loadOne(conn, id, true));
+    if (!cur) {
+      await conn.rollback();
+      await dropMine();
+      return fail(res, 404, "Không tìm thấy phiếu sửa (có thể đã bị xóa)");
+    }
+    const images = [...parseImages(cur.image_urls), req.file.filename];
+    // updated_at = updated_at: thêm ảnh không tính là "sửa phiếu" (không làm máy đang sửa bị báo ghi đè)
+    await conn.query("UPDATE repair_tickets SET image_urls = ?, updated_at = updated_at WHERE id = ?", [JSON.stringify(images), id]);
+    await conn.commit();
+    notify(req, id);
+    res.json({ ok: true, fileName: req.file.filename, images });
+  } catch (err) {
+    await conn.rollback().catch(() => {});
+    await dropMine();
+    res.status(500).json({ error: err.message });
+  } finally {
+    conn.release();
+  }
+};
+
+// DELETE /api/repairs/:id/images/:name
+exports.removeImage = async (req, res) => {
+  const id = toId(req.params.id);
+  const name = path.basename(String(req.params.name || ""));
+  const conn = await db.getConnection();
+  try {
+    await conn.beginTransaction();
+    const cur = id && (await loadOne(conn, id, true));
+    if (!cur) {
+      await conn.rollback();
+      return fail(res, 404, "Không tìm thấy phiếu sửa (có thể đã bị xóa)");
+    }
+    const list = parseImages(cur.image_urls);
+    if (!list.includes(name)) {
+      await conn.rollback();
+      return fail(res, 404, "Không tìm thấy ảnh (có thể đã bị xóa)");
+    }
+    const images = list.filter((x) => x !== name);
+    await conn.query("UPDATE repair_tickets SET image_urls = ?, updated_at = updated_at WHERE id = ?", [images.length ? JSON.stringify(images) : null, id]);
+    await conn.commit();
+    await dropFiles([name]);
+    notify(req, id);
+    res.json({ ok: true, images });
+  } catch (err) {
+    await conn.rollback().catch(() => {});
+    res.status(500).json({ error: err.message });
+  } finally {
+    conn.release();
   }
 };
 

@@ -62,8 +62,12 @@ const _setIpResolver = (fn) => (ipOf = fn);
 /** Yêu cầu gửi từ chính máy chủ */
 const isLocalReq = (req) => isLoopback(ipOf(req));
 
-// Điện thoại chỉ được: xem phiếu BH, sửa nội dung phiếu, tải ảnh.
+// Điện thoại chỉ được: xem phiếu BH, sửa nội dung phiếu, tải ảnh; xem phiếu sửa chữa + thêm ảnh cho phiếu sửa.
 function mobileAllowed(method, apiPath) {
+  if (apiPath.startsWith("/repairs")) {
+    if (method === "GET") return /^\/repairs(\/\d+)?\/?$/.test(apiPath);
+    return method === "POST" && /^\/repairs\/\d+\/images\/?$/.test(apiPath);
+  }
   if (!apiPath.startsWith("/warranties")) return false;
   if (method === "GET") return true;
   if (method === "PUT" && /^\/warranties\/[^/]+\/?$/.test(apiPath)) return true;
@@ -185,7 +189,7 @@ async function requireUploadAuth(req, res, next) {
   try {
     const r = await who(req, req.get(HEADER) || String(req.query.qv_auth || ""));
     if (r.role === "pc") return next();
-    if (r.role === "mobile" && req.path.startsWith("/warranties/")) return next();
+    if (r.role === "mobile" && (req.path.startsWith("/warranties/") || req.path.startsWith("/repairs/"))) return next();
     if (r.role) return res.status(403).send("Không có quyền.");
     return reject(res, r.code, false);
   } catch (e) {

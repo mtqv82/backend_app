@@ -484,6 +484,7 @@ const SCHEMA = [
       col("work_note", "TEXT NULL COMMENT 'Đã sửa / thay gì'"),
       col("status", "VARCHAR(20) NOT NULL DEFAULT 'RECEIVED' COMMENT 'RECEIVED, REPAIRING, DONE, RETURNED, CANCELLED'"),
       col("invoice_id", "INT NULL COMMENT 'Hóa đơn tính tiền'"),
+      col("image_urls", "LONGTEXT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NULL CHECK (JSON_VALID(image_urls))"),
       col("received_at", "DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP"),
       col("done_at", "DATETIME NULL"),
       col("returned_at", "DATETIME NULL"),
