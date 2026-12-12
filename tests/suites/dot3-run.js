@@ -335,6 +335,23 @@ async function botTests() {
   await cb(lastTo().body.reply_markup.inline_keyboard[0][0].callback_data, OWNER);
   check("không chạy bằng pm2: không tự thoát, báo khởi động lại bằng tay", exited === 2 && texts().some((t) => /không chạy bằng pm2/.test(t)), texts());
 
+  let released = null;
+  bot._setDeps({ release: async (o) => ((released = o), { ok: true }) });
+  clear();
+  await say("/phathanh");
+  check("nhân viên gõ /phathanh: từ chối", /chỉ chủ/.test(texts()[0]) && !released, texts());
+  clear();
+  await say("/phathanh", OWNER);
+  const relAsk = lastTo();
+  check("chủ gõ /phathanh: hỏi lại, CHƯA chạy", /Phát hành bản mới/.test(relAsk?.body.text) && !released, relAsk);
+  await cb(relAsk.body.reply_markup.inline_keyboard[0][0].callback_data, OWNER);
+  check("/phathanh xác nhận: chạy đúng 1 lần, báo sẽ nhắn kết quả", released && String(released.chatId) === String(GROUP.id) && texts().some((t) => /Đã bắt đầu phát hành/.test(t)), { released, t: texts() });
+  bot._setDeps({ release: async () => ({ ok: false, text: "Đang có một đợt phát hành chạy rồi" }) });
+  clear();
+  await say("/phathanh", OWNER);
+  await cb(lastTo().body.reply_markup.inline_keyboard[0][0].callback_data, OWNER);
+  check("đang phát hành dở: báo lỗi, không chạy lần 2", texts().some((t) => /Chưa phát hành được: Đang có một đợt/.test(t)), texts());
+
   console.log("--- Cài đặt lệnh Telegram ---");
   let r = await call("PUT", "/api/telegram", { ...asA, body: { owners: "222", commands: true } });
   check("máy trạm đổi ID chủ: 403, không đổi", r.status === 403 && conf.telegram.owners.join() === "111", { r, owners: conf.telegram.owners });

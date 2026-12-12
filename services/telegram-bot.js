@@ -5,11 +5,13 @@
 // - Chủ: ID Telegram nằm trong telegram.owners -> thêm /doanhthu (luôn trả lời NHẮN RIÊNG), /saoluu, /khoidonglai, /capnhat.
 //   Lệnh có thể gây gián đoạn phải bấm nút "Xác nhận" (trong 2 phút, đúng người đã gõ).
 // - Nhóm / người lạ: bỏ qua (chỉ trả lời /id để biết ID của mình).
+// - /phathanh (chủ): chạy 3_Phat_Hanh_Ban_Moi.bat (git pull, tăng version, restart pm2, build .exe, copy sang XAMPP) rồi nhắn kết quả.
 // Không có lệnh chạy câu lệnh tùy ý trên máy chủ.
 const crypto = require("crypto");
+const fs = require("fs");
 const os = require("os");
 const path = require("path");
-const { execFile } = require("child_process");
+const { execFile, spawn } = require("child_process");
 const db = require("../config/db");
 const telegram = require("./telegram");
 
@@ -31,6 +33,7 @@ const deps = {
   backup: () => require("./backup"),
   errors: () => require("./error-report").recentErrors(10),
   exit: () => process.exit(0),
+  release: (o) => startRelease(o),
   underPm2: () => process.env.pm_id !== undefined,
   git: (dir) =>
     new Promise((resolve) =>
@@ -69,6 +72,7 @@ const HELP = [
   "/saoluu – sao lưu ngay",
   "/khoidonglai – khởi động lại máy chủ",
   "/capnhat – tải bản mới (git pull) rồi khởi động lại",
+  "/phathanh – phát hành bản mới cho máy nhân viên (chạy file 3_Phat_Hanh_Ban_Moi.bat)",
 ].join("\n");
 
 function uptimeText(sec) {
@@ -168,12 +172,57 @@ async function cmdBroadcast(text, from) {
   return row ? "✅ Đã gửi lên chuông thông báo của mọi máy." : "❌ Không lưu được thông báo.";
 }
 
+// ---------- Phát hành bản mới ----------
+const RELEASE_BAT = "3_Phat_Hanh_Ban_Moi.bat";
+const RELEASE_LOCK = path.join(ROOT, "logs", "phathanh.lock");
+const RELEASE_MAX_MS = 90 * 60 * 1000; // quá 90 phút coi là treo, cho chạy lại
+const psq = (s) => String(s).replace(/'/g, "''");
+
+/**
+ * Chạy scripts/phat-hanh.ps1 TÁCH KHỎI máy chủ. File .bat có bước "pm2 restart qv-backend": nếu để nó là con của
+ * máy chủ thì bị tắt theo, build không bao giờ xong. powershell trung gian chỉ khởi động tiến trình thật rồi thoát,
+ * nên tiến trình thật không còn dính vào cây tiến trình của máy chủ (đã thử: tắt cả cây của máy chủ, file vẫn chạy xong). Kết quả do chính script nhắn về Telegram.
+ */
+async function startRelease({ chatId }) {
+  if (process.platform !== "win32") return { ok: false, text: "Chỉ chạy được trên máy chủ Windows." };
+  if (!/^-?\d{3,20}$/.test(String(chatId))) return { ok: false, text: "ID cuộc trò chuyện không hợp lệ." };
+  if (!fs.existsSync(path.join(ROOT, RELEASE_BAT))) return { ok: false, text: `Không thấy file ${RELEASE_BAT} ở ${ROOT}` };
+  try {
+    const age = Date.now() - fs.statSync(RELEASE_LOCK).mtimeMs;
+    if (age < RELEASE_MAX_MS) return { ok: false, text: "Đang có một đợt phát hành chạy rồi, đợi nó nhắn kết quả." };
+  } catch {}
+  fs.mkdirSync(path.dirname(RELEASE_LOCK), { recursive: true });
+  fs.writeFileSync(RELEASE_LOCK, JSON.stringify({ at: new Date().toISOString(), chatId }));
+  const script = path.join(__dirname, "..", "scripts", "phat-hanh.ps1");
+  const args = ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", `"${script}"`, "-Root", `"${ROOT}"`, "-ChatId", String(chatId)];
+  const cmd = `Start-Process -FilePath powershell.exe -WindowStyle Hidden -ArgumentList ${args.map((a) => `'${psq(a)}'`).join(",")}`;
+  try {
+    const child = spawn("powershell.exe", ["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", cmd], { stdio: "ignore", windowsHide: true });
+    // KHÔNG dùng detached: powershell không có console thì Start-Process im lặng không chạy gì
+    child.on("error", () => fs.rmSync(RELEASE_LOCK, { force: true }));
+    child.unref();
+    return { ok: true };
+  } catch (e) {
+    fs.rmSync(RELEASE_LOCK, { force: true });
+    return { ok: false, text: e.message };
+  }
+}
+async function runRelease(chatId) {
+  const r = await deps.release({ chatId });
+  if (!r.ok) return `❌ Chưa phát hành được: ${r.text}`;
+  return "🚀 Đã bắt đầu phát hành (kéo code, tăng version, build .exe, copy sang XAMPP).\nMáy chủ sẽ khởi động lại một lần giữa chừng. Mất khoảng vài phút, xong sẽ nhắn kết quả vào đây.";
+}
+
 // ---------- Lệnh cần xác nhận ----------
 const pending = new Map(); // nonce -> { cmd, uid, chatId, exp }
 const DANGER = {
   saoluu: { ask: "Sao lưu database ngay bây giờ?", run: runBackup },
   khoidonglai: { ask: "Khởi động lại máy chủ? Các máy đang dùng sẽ mất kết nối khoảng 10–30 giây.", run: runRestart },
   capnhat: { ask: "Tải bản mới (git pull) rồi khởi động lại máy chủ?", run: runUpdate },
+  phathanh: {
+    ask: "Phát hành bản mới cho máy nhân viên?\nSẽ: git pull src + backend, tăng số phiên bản, khởi động lại máy chủ (mất kết nối 10–30 giây), build file .exe rồi copy sang XAMPP. Mất vài phút.",
+    run: runRelease,
+  },
 };
 
 async function runBackup(chatId) {
@@ -284,6 +333,7 @@ async function onMessage(msg) {
       case "saoluu":
       case "khoidonglai":
       case "capnhat":
+      case "phathanh":
         if (!owner) return await reply(chatId, "⛔ Lệnh này chỉ chủ cửa hàng dùng được.", { reply_to_message_id: msg.message_id });
         return await askConfirm(cmd, msg);
       default:
