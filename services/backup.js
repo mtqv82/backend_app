@@ -535,7 +535,10 @@ const self = {
       const r = await self.run("tu-dong");
       console.log(`[Sao lưu] Đã tự sao lưu: ${r.file} + ảnh (thêm ${r.images.added}) vào ${r.dir}`);
     } catch (e) {
-      if (e.code !== "BUSY") console.error(`[Sao lưu] Tự sao lưu lỗi: ${e.message}`);
+      if (e.code !== "BUSY") {
+        console.error(`[Sao lưu] Tự sao lưu lỗi: ${e.message}`);
+        require("./notify").notify({ level: "critical", type: "sao-luu", title: "Tự sao lưu không thành công", body: e.message, link: "page-settings#st-sec-backup", telegram: false });
+      }
     }
   },
   timer: null,

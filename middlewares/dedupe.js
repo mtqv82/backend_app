@@ -14,6 +14,7 @@ const POST_PATHS = [
   /^\/purchases\/?$/, /^\/purchases\/\d+\/cancel\/?$/, /^\/quotations\/?$/, /^\/repairs\/?$/, /^\/services\/?$/,
   /^\/stock-counts\/?$/, /^\/cashbook\/?$/, /^\/cashbook\/transfer\/?$/, /^\/cashbook\/count\/?$/,
   /^\/warranties\/?$/, /^\/video\/templates\/?$/, /^\/video\/templates\/\d+\/copy\/?$/, /^\/video\/projects\/?$/,
+  /^\/notifications\/?$/,
 ];
 const DELETE_PATHS = [
   /^\/(products|customers|suppliers|quotations|repairs|services|stock-counts|cashbook|warranties)\/\d+\/?$/,

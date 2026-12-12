@@ -162,8 +162,9 @@ const outRow = (r) => ({
   ref_id: r.ref_id || null,
   ref_code: r.ref_code || "",
   auto: !!AUTO[r.kind],
+  updated_at: r.updated_at instanceof Date ? r.updated_at.toISOString() : r.updated_at || null, // middlewares/stale-guard.js
 });
-const COLS = `id, code, DATE_FORMAT(created_at, '%Y-%m-%d %H:%i') t, direction, fund, amount, kind, category, pnl, partner, note, ref_type, ref_id, ref_code`;
+const COLS = `id, code, DATE_FORMAT(created_at, '%Y-%m-%d %H:%i') t, direction, fund, amount, kind, category, pnl, partner, note, ref_type, ref_id, ref_code, updated_at`;
 
 // GET /api/cashbook?from=&to=&fund=ALL|CASH|BANK&dir=ALL|IN|OUT&q=
 // Tồn quỹ từng dòng tính theo quỹ đang xem (Tất cả = tiền mặt + ngân hàng). Lọc thu/chi, tìm chỉ ẩn bớt dòng.

@@ -1,5 +1,6 @@
 // Gửi tin nhắn Telegram (bot của cửa hàng) — dùng cho báo lỗi (services/error-report.js).
-// Cấu hình trong lan-config.json, mục "telegram": { token, chat_id, enabled, send_4xx }
+// Cấu hình trong lan-config.json, mục "telegram": { token, chat_id, enabled, send_4xx, commands, owners }
+// - commands: cho ra lệnh từ Telegram (services/telegram-bot.js). owners: ID Telegram của chủ cửa hàng.
 // - token: lấy từ @BotFather. chat_id: nhóm / người nhận (tìm tự động bằng detectChats()).
 // - Mất mạng internet: tin được giữ lại (tối đa MAX_QUEUE) và gửi bù mỗi RETRY_MS.
 const fs = require("fs");
@@ -24,6 +25,8 @@ function conf() {
     chat_id: String(c.chat_id || ""),
     enabled: c.enabled !== false,
     send_4xx: c.send_4xx !== false,
+    commands: c.commands === true,
+    owners: Array.isArray(c.owners) ? c.owners.map(String).filter((x) => /^\d{3,20}$/.test(x)) : [],
   };
 }
 
@@ -47,7 +50,7 @@ function maskToken(t) {
   return `${id}:${secret.slice(0, 2)}…${secret.slice(-2)}`;
 }
 
-async function call(method, body, token = conf().token) {
+async function call(method, body, token = conf().token, timeoutMs = 15000) {
   if (!token) throw new Error("Chưa nhập token bot Telegram.");
   let res;
   try {
@@ -55,7 +58,7 @@ async function call(method, body, token = conf().token) {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(body || {}),
-      signal: AbortSignal.timeout(15000),
+      signal: AbortSignal.timeout(timeoutMs),
     });
   } catch {
     throw Object.assign(new Error("Không kết nối được Telegram (máy chủ mất mạng internet?)."), { offline: true });
@@ -64,6 +67,7 @@ async function call(method, body, token = conf().token) {
   if (!data.ok) {
     const msg = data.description || `Telegram báo lỗi ${res.status}`;
     if (res.status === 401 || res.status === 404) throw new Error("Token bot không đúng.");
+    if (res.status === 409) throw Object.assign(new Error(msg), { conflict: true });
     if (/chat not found/i.test(msg)) throw new Error("Không tìm thấy nhóm / người nhận (chat ID sai hoặc bot chưa được thêm vào nhóm).");
     throw new Error(msg);
   }
@@ -115,8 +119,16 @@ function send(text) {
   flush();
 }
 
+// Bot đang nhận lệnh (telegram-bot.js) thì nó giữ getUpdates: lấy danh sách nhóm từ bot, không gọi chồng
+let chatSource = null;
+const setChatSource = (fn) => (chatSource = fn);
+
 /** Danh sách nhóm / người vừa nhắn cho bot (để chọn chat ID khỏi tra tay) */
 async function detectChats(token = conf().token) {
+  if (chatSource && token === conf().token) {
+    const list = chatSource();
+    if (list) return list;
+  }
   const updates = await call("getUpdates", { allowed_updates: ["message", "my_chat_member"] }, token);
   const chats = new Map();
   for (const u of updates || []) {
@@ -136,4 +148,4 @@ async function botInfo(token) {
 
 const status = () => ({ ...conf(), token: maskToken(conf().token), has_token: !!conf().token, queued: queue.length, last_error: lastError });
 
-module.exports = { send, sendNow, detectChats, botInfo, saveConf, conf, ready, status };
+module.exports = { send, sendNow, detectChats, botInfo, saveConf, conf, ready, status, call, cut, setChatSource };

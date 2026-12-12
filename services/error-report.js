@@ -58,6 +58,13 @@ function featureOf(method, apiPath) {
 
 // ---------- Gom lỗi lặp ----------
 const recent = new Map(); // key -> { count, title }
+const history = []; // 30 lỗi gần nhất (lệnh /loi trên Telegram)
+function remember(title, text) {
+  const lines = scrub(text).split("\n").slice(2, 6).filter(Boolean);
+  history.push({ at: new Date(), title, detail: lines.join("\n").slice(0, 400) });
+  if (history.length > 30) history.shift();
+}
+const recentErrors = (n = 10) => history.slice(-n).reverse();
 function deliver(key, title, text) {
   const r = recent.get(key);
   if (r) {
@@ -65,6 +72,7 @@ function deliver(key, title, text) {
     return;
   }
   recent.set(key, { count: 0, title });
+  remember(title, text);
   telegram.send(scrub(text));
   setTimeout(() => {
     const x = recent.get(key);
@@ -77,7 +85,7 @@ const clip = (s, n) => (s.length > n ? `${s.slice(0, n)}…` : s);
 
 function reportRequest(req, res, store) {
   const status = res.statusCode;
-  if (status < 400 || SKIP_STATUS.has(status) || res.locals.qvReplayed || res.locals.qvAuthReject) return;
+  if (status < 400 || SKIP_STATUS.has(status) || res.locals.qvReplayed || res.locals.qvAuthReject || res.locals.qvNoReport) return;
   if (status < 500 && !telegram.conf().send_4xx) return;
   const apiPath = (req.originalUrl || req.url).split("?")[0].replace(/^\/api/, "");
   const msg = String(store.body?.error || store.body?.message || "").trim();
@@ -166,4 +174,4 @@ function init() {
   sendCrashLog();
 }
 
-module.exports = { init, track, scrub, sendCrashLog };
+module.exports = { init, track, scrub, sendCrashLog, recentErrors };

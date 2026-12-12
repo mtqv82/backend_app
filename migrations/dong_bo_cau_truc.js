@@ -626,6 +626,36 @@ const SCHEMA = [
     ],
     indexes: [uniq("uq_device_uid", "device_uid"), uniq("uq_device_token", "token_hash")],
   },
+  {
+    table: "thong_bao",
+    about: "chuông thông báo chung cho mọi máy (services/notify.js)",
+    columns: [
+      ID,
+      col("level", "VARCHAR(10) NOT NULL DEFAULT 'info' COMMENT 'info | warning | critical'"),
+      col("type", "VARCHAR(40) NOT NULL DEFAULT 'khac' COMMENT 'Loại: thiet-bi, sao-luu, nghi-trung, tin-nhan...'"),
+      col("title", "VARCHAR(255) NOT NULL"),
+      col("body", "TEXT NULL"),
+      col("link", "VARCHAR(255) NULL COMMENT 'Trang cần mở khi bấm (vd page-settings#st-sec-devices)'"),
+      col("created_by", "VARCHAR(100) NULL COMMENT 'Tên máy tạo'"),
+      col("created_at", "DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP"),
+      col("handled_at", "DATETIME NULL COMMENT 'Đã xử lý (chung mọi máy)'"),
+      col("handled_by", "VARCHAR(100) NULL"),
+      col("reminded_at", "DATETIME NULL COMMENT 'Đã nhắc lại qua Telegram'"),
+    ],
+    indexes: [key("idx_tb_handled", "handled_at"), key("idx_tb_created", "created_at")],
+  },
+  {
+    table: "thong_bao_da_doc",
+    about: "máy nào đã đọc thông báo nào (mỗi máy 1 dòng / thông báo)",
+    columns: [
+      ID,
+      col("notice_id", "INT NOT NULL"),
+      col("reader", "VARCHAR(80) NOT NULL COMMENT 'd<id thiết bị> hoặc ip:<ip> (máy dùng mã chung)'"),
+      col("reader_name", "VARCHAR(100) NULL"),
+      col("read_at", "DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP"),
+    ],
+    indexes: [uniq("uq_tb_read", ["notice_id", "reader"]), key("idx_tb_reader", "reader")],
+  },
 ];
 
 // Cột cũ code không dùng nữa nhưng có dữ liệu cần giữ: gộp sang cột mới trước khi xóa.

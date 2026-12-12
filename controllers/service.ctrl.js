@@ -35,6 +35,7 @@ const out = (r) => ({
   active: !!r.active,
   used: Number(r.used) || 0, // số lần đã làm (theo hóa đơn)
   last_used: r.last_used || null,
+  updated_at: r.updated_at instanceof Date ? r.updated_at.toISOString() : r.updated_at || null, // middlewares/stale-guard.js
 });
 
 /** Đọc + kiểm tra dữ liệu gửi lên. partial = sửa (chỉ trường có gửi) */

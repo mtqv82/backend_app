@@ -11,6 +11,7 @@ const fs = require("fs");
 const path = require("path");
 const db = require("../config/db");
 const telegram = require("./telegram");
+const bell = (o) => require("./notify").notify({ ...o, type: "thiet-bi", link: "page-settings#st-sec-devices", telegram: false });
 
 const CONFIG_PATH = path.join(__dirname, "..", "..", "lan-config.json");
 const PC_IDLE_DAYS = 60;
@@ -149,6 +150,7 @@ function alertPending(row) {
       `Duyệt hoặc chặn: Cài đặt → Thiết bị (trên máy đã duyệt). Không biết máy này thì bấm Chặn.`,
   );
   io?.emit("devices:pending", { name: row.name, ip: row.last_ip });
+  bell({ level: "warning", title: `Máy mới xin kết nối: ${row.name}`, body: `IP: ${row.last_ip || "?"}. Duyệt hoặc chặn trong Cài đặt → Thiết bị.` });
 }
 /** Gửi mã sai / mã không còn hiệu lực: 10 lần trong 10 phút từ 1 IP -> báo (mỗi IP tối đa 1 lần / giờ) */
 function countFail(ip) {
@@ -160,6 +162,7 @@ function countFail(ip) {
   if (f.n >= FAIL_LIMIT && now - f.alerted > 3600 * 1000) {
     f.alerted = now;
     telegram.send(`🚨 CÓ MÁY DÒ MÃ KẾT NỐI\n🕒 ${nowText()}\nIP: ${ip}\n${f.n} lần sai trong ${FAIL_WINDOW / 60000} phút.`);
+    bell({ level: "critical", title: `Có máy dò mã kết nối (IP ${ip})`, body: `${f.n} lần sai trong ${FAIL_WINDOW / 60000} phút.` });
   }
 }
 function alertBlocked(d, ip) {
@@ -167,10 +170,12 @@ function alertBlocked(d, ip) {
   if (now - (blockedAlerts.get(d.id) || 0) < 6 * 3600 * 1000) return;
   blockedAlerts.set(d.id, now);
   telegram.send(`⛔ MÁY ĐÃ BỊ CHẶN VẪN ĐANG THỬ KẾT NỐI\n🕒 ${nowText()}\nTên: ${d.name}\nIP: ${ip}`);
+  bell({ level: "warning", title: `Máy đã bị chặn vẫn thử kết nối: ${d.name}`, body: `IP: ${ip}` });
 }
 /** Điện thoại nhập sai PIN tới mức bị khóa */
 function alertPinLocked(ip) {
   telegram.send(`🚨 NHẬP SAI PIN ĐIỆN THOẠI NHIỀU LẦN\n🕒 ${nowText()}\nIP: ${ip}\nĐã khóa 5 phút.`);
+  bell({ level: "critical", title: `Nhập sai PIN điện thoại nhiều lần (IP ${ip})`, body: "Đã khóa 5 phút." });
 }
 
 // ---------- Xác thực mỗi yêu cầu ----------
@@ -400,6 +405,7 @@ async function remove(id, actor) {
 // ---------- Socket ----------
 function attach(socket, device) {
   socket.data.deviceId = device?.id ?? null;
+  socket.data.deviceName = device?.name || null; // "Quầy 1 đang sửa đơn này" (services/presence.js)
   if (!device?.id) return;
   online.set(device.id, (online.get(device.id) || 0) + 1);
   changed();

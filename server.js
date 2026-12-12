@@ -40,10 +40,14 @@ const serviceRoutes = require("./routes/service.routes");
 const repairRoutes = require("./routes/repair.routes");
 const cashbookRoutes = require("./routes/cashbook.routes");
 const telegramRoutes = require("./routes/telegram.routes");
+const notifyRoutes = require("./routes/notify.routes");
+const notify = require("./services/notify");
 const devicesRoutes = require("./routes/devices.routes");
 const devices = require("./services/devices");
 const errorReport = require("./services/error-report");
 const { dedupe } = require("./middlewares/dedupe");
+const { dupGuard } = require("./middlewares/dup-guard");
+const { staleGuard } = require("./middlewares/stale-guard");
 
 // Báo lỗi về Telegram: bắt console.error + máy chủ sập (xem services/error-report.js)
 errorReport.init();
@@ -53,6 +57,8 @@ const server = http.createServer(app);
 const io = new Server(server, { cors: { origin: "*" } });
 
 app.set("io", io);
+notify.setIo(io); // chuông thông báo: báo mọi máy ngay khi có thông báo mới
+require("./services/presence").attach(io); // "Quầy X đang sửa đơn này"
 devices.setIo(io); // chặn máy -> ngắt socket ngay; báo các máy khi có máy mới xin kết nối
 
 app.use(cors());
@@ -105,6 +111,8 @@ app.use("/api", requireApiAuth);
 io.use(socketAuth);
 // Bấm đúp / gửi lại cùng 1 đơn -> trả kết quả lần đầu, không tạo thêm (middlewares/dedupe.js)
 app.use("/api", dedupe);
+app.use("/api", dupGuard); // 2 máy cùng tạo 1 đơn: hỏi "Vẫn tạo?" (kiểm kê: chỉ 1 phiếu đang mở)
+app.use("/api", staleGuard); // máy khác vừa sửa đơn này: hỏi trước khi ghi đè
 
 app.get("/api/status", async (req, res) => {
   try {
@@ -166,6 +174,7 @@ app.use("/api/services", serviceRoutes);
 app.use("/api/repairs", repairRoutes);
 app.use("/api/cashbook", cashbookRoutes);
 app.use("/api/telegram", telegramRoutes);
+app.use("/api/notifications", notifyRoutes);
 app.use("/api/devices", devicesRoutes);
 io.on("connection", (socket) => {
   console.log(`[Socket] Thiết bị kết nối: ${socket.id}`);
@@ -198,6 +207,8 @@ function startBackendServer() {
       `[QuocVuongPC] LAN API Server & Socket.io đang chạy tại http://0.0.0.0:${port}`,
     );
     require("./services/backup").startSchedule(); // tự sao lưu hằng ngày (Cài đặt → Sao lưu)
+    notify.startJobs(); // nhắc thông báo khẩn chưa xử lý qua Telegram + dọn thông báo cũ
+    require("./services/telegram-bot").start(); // nhận lệnh từ Telegram (khi bật trong Cài đặt)
   });
   return server;
 }

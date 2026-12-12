@@ -40,6 +40,7 @@ const out = (r) => ({
   received_at: iso(r.received_at),
   done_at: iso(r.done_at),
   returned_at: iso(r.returned_at),
+  updated_at: iso(r.updated_at), // máy khác sửa trước -> lưu bị chặn (middlewares/stale-guard.js)
 });
 
 const SELECT = `SELECT r.*, i.final_total AS invoice_total FROM repair_tickets r LEFT JOIN invoices i ON i.id = r.invoice_id`;
