@@ -197,6 +197,102 @@ async function cleanup() {
   await db.query("DELETE r FROM thong_bao_da_doc r LEFT JOIN thong_bao t ON t.id = r.notice_id WHERE t.id IS NULL");
   return a.affectedRows || 0;
 }
+// ---------- Tóm tắt mỗi sáng (sau 8h, mỗi loại tối đa 1 thông báo / ngày) ----------
+// Hàng sắp hết (mức ở Cài đặt), phiếu sửa quá ngày hẹn trả, hóa đơn nợ quá 30 ngày.
+// Mọi máy đều chạy việc nền nhưng dùng chung 1 database: GET_LOCK để chỉ 1 máy gửi.
+const DIGEST_HOUR = 8;
+const DEBT_DAYS = 30;
+const fmtMoney = (n) => Math.round(Number(n) || 0).toLocaleString("vi-VN");
+const DIGESTS = [
+  {
+    type: "ton-kho",
+    async build() {
+      let th = 3;
+      try {
+        const [[s]] = await db.query("SELECT low_stock_limit FROM store_settings WHERE id = 1");
+        if (s && s.low_stock_limit !== null && s.low_stock_limit !== undefined) th = Number(s.low_stock_limit) || 0;
+      } catch { /* chưa có cột: mặc định 3 */ }
+      if (th <= 0) return null;
+      const [[c]] = await db.query("SELECT COUNT(*) n FROM products WHERE stock > 0 AND stock <= ?", [th]);
+      if (!Number(c.n)) return null;
+      const [top] = await db.query("SELECT name, stock FROM products WHERE stock > 0 AND stock <= ? ORDER BY stock, name LIMIT 5", [th]);
+      return {
+        level: "warning",
+        title: `${c.n} sản phẩm sắp hết hàng (còn ≤ ${th})`,
+        body: top.map((p) => `• ${p.name}: còn ${p.stock}`).join("\n") + (c.n > top.length ? `\n… và ${c.n - top.length} món khác` : ""),
+        link: "page-inventory",
+      };
+    },
+  },
+  {
+    type: "sua-qua-hen",
+    async build() {
+      const [[c]] = await db.query("SELECT COUNT(*) n FROM repair_tickets WHERE status IN ('RECEIVED','REPAIRING') AND promised_at IS NOT NULL AND promised_at < CURDATE()");
+      if (!Number(c.n)) return null;
+      const [top] = await db.query(
+        `SELECT code, customer_name, device, promised_at FROM repair_tickets
+         WHERE status IN ('RECEIVED','REPAIRING') AND promised_at IS NOT NULL AND promised_at < CURDATE() ORDER BY promised_at LIMIT 5`,
+      );
+      const d = (x) => { const t = new Date(x); return `${String(t.getDate()).padStart(2, "0")}/${String(t.getMonth() + 1).padStart(2, "0")}`; };
+      return {
+        level: "warning",
+        title: `${c.n} phiếu sửa chữa quá ngày hẹn trả`,
+        body: top.map((r) => `• ${r.code || ""} ${r.customer_name || ""}${r.device ? ` – ${r.device}` : ""} (hẹn ${d(r.promised_at)})`).join("\n") +
+          (c.n > top.length ? `\n… và ${c.n - top.length} phiếu khác` : ""),
+        link: "page-services",
+      };
+    },
+  },
+  {
+    type: "cong-no",
+    async build() {
+      const [[c]] = await db.query(
+        "SELECT COUNT(DISTINCT customer_id) n, COALESCE(SUM(debt_amount),0) total FROM invoices WHERE debt_amount > 0 AND customer_id IS NOT NULL AND created_at < NOW() - INTERVAL ? DAY",
+        [DEBT_DAYS],
+      );
+      if (!Number(c.n)) return null;
+      const [top] = await db.query(
+        `SELECT c.name, SUM(i.debt_amount) debt, MIN(i.created_at) oldest FROM invoices i JOIN customers c ON c.id = i.customer_id
+         WHERE i.debt_amount > 0 AND i.created_at < NOW() - INTERVAL ? DAY GROUP BY c.id ORDER BY debt DESC LIMIT 5`,
+        [DEBT_DAYS],
+      );
+      return {
+        level: "info",
+        title: `${c.n} khách nợ quá ${DEBT_DAYS} ngày (${fmtMoney(c.total)}đ)`,
+        body: top.map((r) => `• ${r.name}: ${fmtMoney(r.debt)}đ`).join("\n") + (c.n > top.length ? `\n… và ${c.n - top.length} khách khác` : ""),
+        link: "page-customers",
+      };
+    },
+  },
+];
+/** Chạy tóm tắt nếu đã qua 8h và hôm nay chưa gửi loại đó. Trả về danh sách loại vừa gửi. */
+async function digestTick(now = new Date()) {
+  if (now.getHours() < DIGEST_HOUR) return [];
+  await ready();
+  const conn = await db.getConnection();
+  const sent = [];
+  try {
+    const [[l]] = await conn.query("SELECT GET_LOCK('qv_thong_bao_sang', 0) got");
+    if (Number(l.got) !== 1) return [];
+    try {
+      for (const g of DIGESTS) {
+        const [[had]] = await db.query("SELECT COUNT(*) n FROM thong_bao WHERE type = ? AND created_at >= CURDATE()", [g.type]);
+        if (Number(had.n)) continue;
+        let n;
+        try { n = await g.build(); } catch (e) { console.warn(`[Thông báo] Tóm tắt ${g.type}: ${e.message}`); continue; }
+        if (!n) continue;
+        await notify({ ...n, type: g.type, by: "Tự động", telegram: false });
+        sent.push(g.type);
+      }
+    } finally {
+      await conn.query("SELECT RELEASE_LOCK('qv_thong_bao_sang')").catch(() => {});
+    }
+  } finally {
+    conn.release();
+  }
+  return sent;
+}
+
 let jobTimer = null;
 let lastClean = 0;
 function startJobs() {
@@ -204,6 +300,7 @@ function startJobs() {
   jobTimer = setInterval(async () => {
     try {
       await remindTick();
+      await digestTick();
       if (Date.now() - lastClean > 3600 * 1000) {
         lastClean = Date.now();
         await cleanup();
@@ -216,4 +313,4 @@ function startJobs() {
   jobTimer.unref?.();
 }
 
-module.exports = { notify, list, markRead, handle, readers, readerOf, remindTick, cleanup, startJobs, setIo, LEVELS, ready };
+module.exports = { notify, list, markRead, handle, readers, readerOf, remindTick, digestTick, cleanup, startJobs, setIo, LEVELS, ready };

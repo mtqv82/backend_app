@@ -5,6 +5,7 @@ const devices = require("../services/devices");
 const appVersion = require("../services/app-version");
 const { isLocalReq } = require("../middlewares/auth");
 
+const httpsState = () => require("../services/https-mux").state;
 const fail = (res, e) => res.status(e.status || 500).json({ ok: false, error: e.message });
 const local = (req) => isLocalReq(req);
 
@@ -17,6 +18,9 @@ exports.list = async (req, res) => {
       latest_version: appVersion.serverVersion(),
       me: req.qvDevice?.id ?? null,
       on_server: local(req),
+      // HTTPS: có chạy không, vân tay gốc (so với máy trạm), máy này đang kết nối có mã hóa không
+      https: { enabled: httpsState().enabled, error: httpsState().error, fingerprint: httpsState().caFingerprint, ips: httpsState().ips, not_after: httpsState().notAfter },
+      secure_now: !!req.socket?.encrypted,
       pc_idle_days: devices.PC_IDLE_DAYS,
       mobile_idle_days: devices.MOBILE_IDLE_DAYS,
     });
@@ -49,7 +53,13 @@ exports.settings = (req, res) => {
   if (!local(req)) return res.status(403).json({ ok: false, error: "Chỉ đổi được trên máy chủ." });
   try {
     if (req.body?.allow_shared_key !== undefined) devices.setAllowShared(req.body.allow_shared_key);
-    res.json({ ok: true, allow_shared_key: devices.allowShared() });
+    if (req.body?.https_only !== undefined) {
+      if (req.body.https_only && !httpsState().enabled) {
+        return res.status(400).json({ ok: false, error: "Máy chủ chưa chạy được HTTPS nên không bật được (xem lỗi ở mục HTTPS)." });
+      }
+      devices.setHttpsOnly(req.body.https_only);
+    }
+    res.json({ ok: true, allow_shared_key: devices.allowShared(), https_only: devices.httpsOnly() });
   } catch (e) {
     fail(res, e);
   }

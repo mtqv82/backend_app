@@ -52,6 +52,7 @@ const SUITES = [
   { name: "dot1", file: "dot1-run.js", args: () => [ROOT], db: true },
   { name: "dot2", file: "dot2-run.js", args: () => [ROOT], db: true },
   { name: "dot3", file: "dot3-run.js", args: () => [ROOT], db: true },
+  { name: "dot4", file: "dot4-run.js", args: () => [ROOT], db: true },
   { name: "cost", file: "cost-run.js", args: (c) => [ROOT, c.out], db: true, ui: true },
   { name: "ui", file: "ui-run.js", args: (c) => [ROOT, c.out], db: true, ui: true },
   { name: "nav", file: "nav-run.js", args: (c) => [ROOT, c.out], db: true, ui: true },

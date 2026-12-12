@@ -5,8 +5,8 @@
 // - Không có X-QV-Base (máy chưa cập nhật, gọi từ chỗ khác): làm như cũ.
 const db = require("../config/db");
 
-const TABLES = { products: "products", quotations: "quotations", services: "services", repairs: "repair_tickets", cashbook: "cash_entries" };
-const RE = /^\/(products|quotations|services|repairs|cashbook)\/(\d+)\/?$/;
+const TABLES = { products: "products", quotations: "quotations", services: "services", repairs: "repair_tickets", cashbook: "cash_entries", warranties: "warranties" };
+const RE = /^\/(products|quotations|services|repairs|cashbook|warranties)\/(\d+)\/?$/;
 const lastEditor = new Map(); // "loại:id" -> { name, at }
 const p2 = (n) => String(n).padStart(2, "0");
 const hm = (d) => `${p2(d.getHours())}:${p2(d.getMinutes())}`;

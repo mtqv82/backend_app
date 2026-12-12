@@ -150,7 +150,8 @@ exports.uploadImage = async (req, res) => {
     const newImagesJson = JSON.stringify(currentImages);
 
     await conn.query(
-      "UPDATE warranties SET image_urls = ? WHERE ticket_code = ?",
+      // updated_at = updated_at: thêm ảnh không tính là "sửa đơn" (không làm máy đang sửa bị báo ghi đè)
+      "UPDATE warranties SET image_urls = ?, updated_at = updated_at WHERE ticket_code = ?",
       [newImagesJson, ticketCode],
     );
     await conn.commit();

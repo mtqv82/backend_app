@@ -118,6 +118,24 @@ function setAllowShared(on) {
   config.auth = { ...(config.auth || {}), allow_shared_key: !!on };
   writeConfig();
 }
+// HTTPS (đợt 4): máy nào đang kết nối có mã hóa; bật "chỉ HTTPS" thì máy kết nối thường (trừ chính máy chủ) bị từ chối
+const httpsOnly = () => authConf().https_only === true;
+function setHttpsOnly(on) {
+  const config = db.getConfig();
+  config.auth = { ...(config.auth || {}), https_only: !!on };
+  writeConfig();
+}
+const secureById = new Map(); // id thiết bị -> lần gọi gần nhất có mã hóa không
+function markSecure(device, ip, secure) {
+  if (!device || device.server) return;
+  if (device.id) {
+    if (secureById.get(device.id) !== secure) {
+      secureById.set(device.id, secure);
+      changed();
+    }
+  } else if (device.legacy && legacy.has(ip)) legacy.get(ip).secure = secure;
+}
+
 /** Đổi mã kết nối chung / PIN điện thoại (máy đã duyệt không bị ảnh hưởng) */
 function rotate(what) {
   const config = db.getConfig();
@@ -342,6 +360,7 @@ function view(d) {
     approved_at: d.approved_at,
     last_seen_at: d.last_seen_at,
     online: (online.get(d.id) || 0) > 0,
+    secure: secureById.has(d.id) ? secureById.get(d.id) : null, // null = chưa thấy kết nối từ lúc máy chủ chạy
     expires_in_days:
       d.status === "approved"
         ? Math.max(0, Math.ceil(((d.kind === "mobile" ? MOBILE_IDLE_DAYS : PC_IDLE_DAYS) * DAY - (Date.now() - Math.max(ms(d.last_seen_at), ms(d.approved_at), ms(d.created_at)))) / DAY))
@@ -357,7 +376,7 @@ async function list() {
   const legacyList = [...legacy.values()]
     .filter((x) => Date.now() - ms(x.last_seen) < 7 * DAY)
     .sort((a, b) => ms(b.last_seen) - ms(a.last_seen));
-  return { devices, legacy: legacyList, allow_shared_key: allowShared() };
+  return { devices, legacy: legacyList, allow_shared_key: allowShared(), https_only: httpsOnly() };
 }
 
 function notFound() {
@@ -423,5 +442,6 @@ function kick(id) {
 
 module.exports = {
   ready, resolve, register, loginMobile, list, update, remove, attach, setIo, rotate, setAllowShared, allowShared,
+  httpsOnly, setHttpsOnly, markSecure,
   isSharedKey, isPin, alertPinLocked, sha, TOKEN_RE, SERVER_DEVICE, PC_IDLE_DAYS, MOBILE_IDLE_DAYS, _reset, _setConfigWriter,
 };

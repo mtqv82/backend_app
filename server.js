@@ -12,6 +12,7 @@ const {
   requireUploadAuth,
   authInfo,
   socketAuth,
+  requireHttps,
   isLoopback,
 } = require("./middlewares/auth");
 
@@ -62,6 +63,14 @@ require("./services/presence").attach(io); // "Quầy X đang sửa đơn này"
 devices.setIo(io); // chặn máy -> ngắt socket ngay; báo các máy khi có máy mới xin kết nối
 
 app.use(cors());
+// HTTPS (đợt 4, services/https-mux.js): bật "chỉ HTTPS" thì kết nối thường từ máy khác bị từ chối / chuyển sang https
+app.use(requireHttps);
+// Chứng chỉ gốc của cửa hàng (công khai, không có khóa bí mật): điện thoại tải về cài 1 lần để hết cảnh báo "không an toàn"
+app.get("/ca.crt", (req, res) => {
+  const s = require("./services/https-mux").state;
+  if (!s.caPem) return res.status(404).send("Máy chủ chưa bật HTTPS.");
+  res.type("application/x-x509-ca-cert").set("Content-Disposition", 'attachment; filename="QuocVuongPC-goc.crt"').send(s.caPem);
+});
 // Nhập Excel gửi cả file trong 1 lần (vài trăm dòng đã quá mức mặc định 100kb)
 app.use("/api/products/import", express.json({ limit: "20mb" }));
 app.use("/api/ai/chat", express.json({ limit: "2mb" }));
@@ -191,7 +200,9 @@ function startBackendServer() {
   if (started) return server;
   started = true;
 
-  server.on("error", (err) => {
+  // HTTP + HTTPS chung cổng (services/https-mux.js); không tạo được chứng chỉ -> HTTP như cũ
+  const listener = require("./services/https-mux").create(server) || server;
+  listener.on("error", (err) => {
     if (err.code === "EADDRINUSE") {
       // Đã có server khác chạy trên cổng này (vd. đã bật bằng file .bat) -> dùng chung, không crash.
       console.warn(
@@ -202,9 +213,9 @@ function startBackendServer() {
     }
   });
 
-  server.listen(port, "0.0.0.0", () => {
+  listener.listen(port, "0.0.0.0", () => {
     console.log(
-      `[QuocVuongPC] LAN API Server & Socket.io đang chạy tại http://0.0.0.0:${port}`,
+      `[QuocVuongPC] LAN API Server & Socket.io đang chạy tại cổng ${port} (http${listener === server ? "" : " + https"})`,
     );
     require("./services/backup").startSchedule(); // tự sao lưu hằng ngày (Cài đặt → Sao lưu)
     notify.startJobs(); // nhắc thông báo khẩn chưa xử lý qua Telegram + dọn thông báo cũ

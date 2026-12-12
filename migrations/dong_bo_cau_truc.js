@@ -326,6 +326,7 @@ const SCHEMA = [
       col("status", "VARCHAR(50) DEFAULT 'Đang xử lý'"),
       col("note", "TEXT NULL"),
       col("image_urls", "LONGTEXT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NULL CHECK (JSON_VALID(image_urls))"),
+      col("updated_at", "DATETIME NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT 'Lần sửa cuối (chống ghi đè)'"),
     ],
     indexes: [uniq("ticket_code", "ticket_code")],
   },

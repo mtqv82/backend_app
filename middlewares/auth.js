@@ -168,6 +168,7 @@ async function requireApiAuth(req, res, next) {
     const r = await who(req, cred);
     if (r.role) {
       req.qvDevice = r.device;
+      devices.markSecure(r.device, ipOf(req), !!req.socket?.encrypted);
       if (r.role === "pc") return next();
       if (r.role === "mobile" && mobileAllowed(req.method, req.path)) return next();
       return res.status(403).json({ ok: false, error: "Không có quyền." });
@@ -198,12 +199,13 @@ function authInfo(req, res) {
     return res.status(403).json({ ok: false, error: "Chỉ xem được trên máy chủ." });
   }
   const a = db.getConfig().auth || {};
-  res.json({ ok: true, pc_key: a.pc_key, mobile_pin: a.mobile_pin, allow_shared_key: devices.allowShared() });
+  res.json({ ok: true, pc_key: a.pc_key, mobile_pin: a.mobile_pin, allow_shared_key: devices.allowShared(), https_only: devices.httpsOnly() });
 }
 
 async function socketAuth(socket, next) {
   try {
     const ip = socket.handshake.address;
+    if (devices.httpsOnly() && !socket.handshake.secure && !isLoopback(ip)) return next(new Error("https_required"));
     const cred = socket.handshake.auth?.key || socket.handshake.headers[HEADER];
     const r = await devices.resolve(ip, cred, { local: isLoopback(ip), version: socket.handshake.auth?.v });
     if (!r.role) return next(new Error("unauthorized"));
@@ -214,4 +216,20 @@ async function socketAuth(socket, next) {
   }
 }
 
-module.exports = { mobileLogin, register, me, requireApiAuth, requireUploadAuth, authInfo, socketAuth, isLoopback, isLocalReq, _setIpResolver };
+/**
+ * Bật "chỉ HTTPS": kết nối thường từ máy khác bị từ chối (chính máy chủ vẫn được).
+ * API -> 403 HTTPS_REQUIRED; mở trang -> chuyển sang https:// cùng địa chỉ.
+ */
+function requireHttps(req, res, next) {
+  if (!devices.httpsOnly() || req.socket?.encrypted || isLoopback(ipOf(req))) return next();
+  if (req.path === "/ca.crt") return next(); // điện thoại tải chứng chỉ qua http trước khi tin được https
+  if (!require("../services/https-mux").state.enabled) return next(); // máy chủ không có HTTPS: không chặn (tránh khóa cả cửa hàng)
+  if (req.path.startsWith("/api") || req.path.startsWith("/uploads") || req.path.startsWith("/socket.io")) {
+    res.locals.qvAuthReject = true;
+    return res.status(403).json({ ok: false, code: "HTTPS_REQUIRED", error: "Máy chủ chỉ nhận kết nối mã hóa (HTTPS). Cập nhật phần mềm máy này." });
+  }
+  if (req.method === "GET" && req.get("host")) return res.redirect(301, `https://${req.get("host")}${req.originalUrl}`);
+  return res.status(403).send("Cần kết nối HTTPS.");
+}
+
+module.exports = { requireHttps, mobileLogin, register, me, requireApiAuth, requireUploadAuth, authInfo, socketAuth, isLoopback, isLocalReq, _setIpResolver };
