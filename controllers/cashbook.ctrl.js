@@ -94,7 +94,8 @@ async function insertEntry(conn, e) {
       "SELECT code FROM cash_entries WHERE code LIKE ? ORDER BY LENGTH(code) DESC, code DESC LIMIT 1",
       [`${prefix}%`],
     );
-    const code = prefix + p2(last ? (parseInt(last.code.slice(prefix.length), 10) || 0) + 1 : 1);
+    // Trong transaction, SELECT đọc ảnh chụp cũ (không thấy mã máy khác vừa ghi) -> thử lại phải tự tăng số, không thì lặp đúng mã cũ
+    const code = prefix + p2((last ? parseInt(last.code.slice(prefix.length), 10) || 0 : 0) + 1 + tries);
     try {
       const [r] = await conn.query(
         `INSERT INTO cash_entries (code, created_at, direction, fund, amount, kind, category, pnl, partner, note, ref_type, ref_id, ref_code)

@@ -100,16 +100,31 @@ exports.processCheckout = async (req, res) => {
         );
         customerId = cusRes.insertId;
       }
-    } else if (rawName && (cusType !== "Khách lẻ" || isDebt)) {
-      // Khách thợ, hoặc khách ghi nợ: cần hồ sơ riêng để theo dõi nợ (không gộp vào "Khách lẻ")
-      const code =
-        "KH" + String(Date.now()).slice(-6) + Math.floor(Math.random() * 10);
-      const [cusRes] = await connection.query(
-        `INSERT INTO customers (customer_code, name, phone, address, type)
-         VALUES (?, ?, NULL, ?, ?)`,
-        [code, cusName, cusAddress, cusType]
+    } else if (rawName && rawName.toLowerCase() !== "khách lẻ") {
+      // Có tên, không SĐT: hồ sơ riêng theo tên (không gộp vào "Khách lẻ"), SĐT để trống.
+      // Đã có hồ sơ cùng tên mà cũng chưa có SĐT -> dùng lại, không tạo thêm mỗi lần bán.
+      const [[same]] = await connection.query(
+        `SELECT id FROM customers
+         WHERE (phone IS NULL OR phone = '') AND customer_code <> 'KH-LE' AND LOWER(TRIM(name)) = LOWER(?)
+         ORDER BY id LIMIT 1`,
+        [rawName]
       );
-      customerId = cusRes.insertId;
+      if (same) {
+        customerId = same.id;
+        await connection.query(
+          `UPDATE customers SET address = COALESCE(NULLIF(?, ''), address) WHERE id = ?`,
+          [cusAddress, customerId]
+        );
+      } else {
+        const code =
+          "KH" + String(Date.now()).slice(-6) + Math.floor(Math.random() * 10);
+        const [cusRes] = await connection.query(
+          `INSERT INTO customers (customer_code, name, phone, address, type)
+           VALUES (?, ?, NULL, ?, ?)`,
+          [code, cusName, cusAddress, cusType]
+        );
+        customerId = cusRes.insertId;
+      }
     } else {
       const [walkIn] = await connection.query(
         `SELECT id FROM customers WHERE customer_code = 'KH-LE' LIMIT 1`

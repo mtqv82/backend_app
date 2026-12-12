@@ -7,6 +7,7 @@ const db = require("./config/db");
 const {
   mobileLogin,
   requireApiAuth,
+  requireUploadAuth,
   authInfo,
   socketAuth,
   isLoopback,
@@ -36,6 +37,12 @@ const stockCountRoutes = require("./routes/stock-count.routes");
 const serviceRoutes = require("./routes/service.routes");
 const repairRoutes = require("./routes/repair.routes");
 const cashbookRoutes = require("./routes/cashbook.routes");
+const telegramRoutes = require("./routes/telegram.routes");
+const errorReport = require("./services/error-report");
+const { dedupe } = require("./middlewares/dedupe");
+
+// Báo lỗi về Telegram: bắt console.error + máy chủ sập (xem services/error-report.js)
+errorReport.init();
 
 const app = express();
 const server = http.createServer(app);
@@ -79,13 +86,18 @@ app.get("/", (req, res) => {
   res.sendFile(path.join(__dirname, "../src/mobile.html"));
 });
 
-app.use("/uploads", express.static(path.join(__dirname, "../uploads")));
+// Ảnh (bảo hành, ảnh AI): phải có mã kết nối (?qv_auth= hoặc header), máy chủ không cần
+app.use("/uploads", requireUploadAuth, express.static(path.join(__dirname, "../uploads")));
 
 // ---- Xác thực: mọi /api phía dưới đều cần mã (trừ khi gọi từ chính máy chủ) ----
+// Lỗi trả về từ /api -> báo Telegram (đặt trước mọi route /api)
+app.use("/api", errorReport.track);
 app.post("/api/auth/mobile-login", mobileLogin);
 app.get("/api/auth/info", authInfo);
 app.use("/api", requireApiAuth);
 io.use(socketAuth);
+// Bấm đúp / gửi lại cùng 1 đơn -> trả kết quả lần đầu, không tạo thêm (middlewares/dedupe.js)
+app.use("/api", dedupe);
 
 app.get("/api/status", async (req, res) => {
   try {
@@ -101,7 +113,11 @@ app.get("/api/status", async (req, res) => {
   }
 });
 
+// Đổi kết nối MySQL: chỉ trên chính máy chủ (máy khác đổi nhầm là cả hệ thống mất database)
 app.post("/api/config", async (req, res) => {
+  if (!isLoopback(req.socket.remoteAddress)) {
+    return res.status(403).json({ ok: false, error: "Chỉ đổi kết nối MySQL được trên máy chủ." });
+  }
   try {
     const { host, port, user, password, database } = req.body;
     db.updateConfig({
@@ -142,6 +158,7 @@ app.use("/api/stock-counts", stockCountRoutes);
 app.use("/api/services", serviceRoutes);
 app.use("/api/repairs", repairRoutes);
 app.use("/api/cashbook", cashbookRoutes);
+app.use("/api/telegram", telegramRoutes);
 io.on("connection", (socket) => {
   console.log(`[Socket] Thiết bị kết nối: ${socket.id}`);
   socket.on("disconnect", () =>

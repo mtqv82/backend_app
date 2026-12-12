@@ -111,6 +111,16 @@ function requireApiAuth(req, res, next) {
     .json({ ok: false, error: role ? "Không có quyền." : "Chưa xác thực. Nhập mã kết nối trong Cài đặt." });
 }
 
+/** Ảnh trong /uploads: thẻ <img> không gửi được header -> nhận mã qua ?qv_auth= (hoặc header).
+ *  Điện thoại chỉ xem được ảnh bảo hành. Chính máy chủ không cần mã. */
+function requireUploadAuth(req, res, next) {
+  const cred = req.get(HEADER) || String(req.query.qv_auth || "");
+  const role = resolveRole(req.socket.remoteAddress, cred);
+  if (role === "pc") return next();
+  if (role === "mobile" && req.path.startsWith("/warranties/")) return next();
+  return res.status(role ? 403 : 401).send(role ? "Không có quyền." : "Chưa xác thực.");
+}
+
 /** Thông tin mã — chỉ trả cho chính máy chủ để admin xem/chia sẻ. */
 function authInfo(req, res) {
   if (!isLoopback(req.socket.remoteAddress)) {
@@ -126,4 +136,4 @@ function socketAuth(socket, next) {
   next(new Error("unauthorized"));
 }
 
-module.exports = { mobileLogin, requireApiAuth, authInfo, socketAuth, isLoopback };
+module.exports = { mobileLogin, requireApiAuth, requireUploadAuth, authInfo, socketAuth, isLoopback };

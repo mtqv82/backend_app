@@ -318,8 +318,8 @@ function fakeRun(provider) {
     check("server.js: /uploads phục vụ đúng thư mục ảnh (uploads/ai-posts)", path.resolve(defaultDir) === path.join(ROOT, "uploads", "ai-posts"), defaultDir);
     const serverSrc = fs.readFileSync(path.join(BACKEND, "server.js"), "utf8");
     check(
-      "server.js: /uploads gắn trước kiểm tra đăng nhập, /api/ai/fb nhận thân 1mb",
-      serverSrc.includes('app.use("/uploads", express.static(path.join(__dirname, "../uploads")))') && serverSrc.includes('app.use("/api/ai/fb", express.json({ limit: "1mb" }))'),
+      "server.js: /uploads cần mã kết nối (requireUploadAuth), /api/ai/fb nhận thân 1mb",
+      serverSrc.includes('app.use("/uploads", requireUploadAuth, express.static(path.join(__dirname, "../uploads")))') && serverSrc.includes('app.use("/api/ai/fb", express.json({ limit: "1mb" }))'),
     );
     const jpg = (n, size = 3000) => Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), crypto.randomBytes(size), Buffer.from([n & 255])]);
     const png = () => Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), crypto.randomBytes(500)]);

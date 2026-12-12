@@ -1,3 +1,4 @@
+const fs = require("fs");
 const db = require("../config/db");
 const { getPrefixes } = require("../services/doc-codes");
 
@@ -120,12 +121,22 @@ exports.uploadImage = async (req, res) => {
 
   const ticketCode = req.body.ticket_code;
   const fileName = req.file.filename;
+  // Lỗi -> xóa ảnh vừa lưu xuống đĩa (không để ảnh thừa không thuộc phiếu nào)
+  const dropFile = () => fs.promises.rm(req.file.path, { force: true }).catch(() => {});
 
+  // Khóa dòng phiếu: 2 ảnh tải lên cùng lúc không ghi đè danh sách ảnh của nhau
+  const conn = await db.getConnection();
   try {
-    const [results] = await db.query(
-      "SELECT image_urls FROM warranties WHERE ticket_code = ?",
+    await conn.beginTransaction();
+    const [results] = await conn.query(
+      "SELECT image_urls FROM warranties WHERE ticket_code = ? FOR UPDATE",
       [ticketCode],
     );
+    if (!results.length) {
+      await conn.rollback();
+      await dropFile();
+      return res.status(404).json({ error: `Không tìm thấy phiếu bảo hành ${ticketCode || ""}.`.trim() });
+    }
 
     let currentImages = [];
     if (results.length > 0 && results[0].image_urls) {
@@ -138,10 +149,11 @@ exports.uploadImage = async (req, res) => {
     currentImages.push(fileName);
     const newImagesJson = JSON.stringify(currentImages);
 
-    await db.query(
+    await conn.query(
       "UPDATE warranties SET image_urls = ? WHERE ticket_code = ?",
       [newImagesJson, ticketCode],
     );
+    await conn.commit();
 
     const port = db.getConfig().server.api_port || 3456;
     const io = req.app.get("io");
@@ -155,7 +167,12 @@ exports.uploadImage = async (req, res) => {
 
     res.json({ success: true, fileName });
   } catch (err) {
+    await conn.rollback().catch(() => {});
+    await dropFile();
+    console.error("LỖI TẢI ẢNH BẢO HÀNH:", err.message);
     res.status(500).json({ error: err.message });
+  } finally {
+    conn.release();
   }
 };
 

@@ -430,6 +430,8 @@ async function pump() {
     console.error(`[Video mẫu] Lỗi dựng: ${e.message}`);
   } finally {
     Q.running = null;
+    // Dự án bị xóa trong lúc đang dựng: giờ FFmpeg đã đóng file -> xóa nốt (kể cả file vừa dựng xong)
+    if (leftovers.size) sweepLeftovers();
     setImmediate(pump);
   }
 }
@@ -819,14 +821,54 @@ function queueOutdated(pid, ctx, onlyIds = null) {
   return n;
 }
 
+// Xóa file của dự án đã xóa. Windows không cho xóa file đang mở (FFmpeg đang dựng dở cảnh đó -> EPERM/EBUSY):
+// bỏ qua file đó, ghi nhớ tiền tố rồi xóa lại sau khi việc dựng xong (pump) và mỗi LEFTOVER_MS.
+const leftovers = new Set();
+const LEFTOVER_MS = 60 * 1000;
+let leftoverTimer = null;
+
 function removeFiles(prefix) {
   let dir;
   try {
     dir = previewDir();
   } catch {
-    return;
+    return true;
   }
-  for (const f of fs.readdirSync(dir)) if (f.startsWith(prefix)) fs.rmSync(path.join(dir, f), { force: true });
+  let clean = true;
+  for (const f of fs.readdirSync(dir)) {
+    if (!f.startsWith(prefix)) continue;
+    try {
+      fs.rmSync(path.join(dir, f), { force: true });
+    } catch (e) {
+      if (!["EPERM", "EBUSY", "EACCES"].includes(e.code)) throw e;
+      clean = false;
+    }
+  }
+  return clean;
+}
+
+function sweepLeftovers() {
+  for (const prefix of [...leftovers]) {
+    // Việc đang dựng thuộc dự án này: còn có thể ghi thêm file -> giữ lại, xóa tiếp khi việc đó xong
+    const busy = Q.running && prefix === `p${Q.running.pid}-`;
+    try {
+      if (removeFiles(prefix) && !busy) leftovers.delete(prefix);
+    } catch {
+      leftovers.delete(prefix);
+    }
+  }
+  if (leftovers.size && !leftoverTimer) {
+    leftoverTimer = setTimeout(() => {
+      leftoverTimer = null;
+      sweepLeftovers();
+    }, LEFTOVER_MS);
+    leftoverTimer.unref?.();
+  }
+}
+
+function removeProjectFiles(prefix) {
+  leftovers.add(prefix);
+  sweepLeftovers();
 }
 
 async function deleteProject(pid) {
@@ -836,7 +878,7 @@ async function deleteProject(pid) {
   Q.tasks = Q.tasks.filter((t) => t.pid !== id);
   for (const k of [...Q.errors.keys()]) if (k.startsWith(`${id}:`)) Q.errors.delete(k);
   exporting.delete(id);
-  removeFiles(`p${id}-`);
+  removeProjectFiles(`p${id}-`);
 }
 
 // ---------- Cảnh ----------
