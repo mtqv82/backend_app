@@ -37,4 +37,21 @@ async function verify(conn) {
   if (want && norm(r.dir) !== norm(want)) throw new Error(`Sai máy chủ test (dữ liệu ở ${r.dir})`);
 }
 
-module.exports = { ROOT, BIN, bin, config, verify };
+/**
+ * Bỏ dữ liệu khỏi file sao lưu .sql, chỉ giữ cấu trúc bảng. Lệnh INSERT có thể nằm trên nhiều dòng
+ * (mỗi dòng 1 hàng dữ liệu, kết thúc bằng dấu ;), nên bỏ từ dòng "INSERT INTO" tới dòng kết thúc bằng ";".
+ */
+function structureOnly(sql) {
+  const out = [];
+  let skipping = false;
+  for (const line of String(sql).split(/\r?\n/)) {
+    if (skipping || /^INSERT INTO /.test(line)) {
+      skipping = !/;\s*$/.test(line);
+      continue;
+    }
+    out.push(line);
+  }
+  return out.join("\n");
+}
+
+module.exports = { ROOT, BIN, bin, config, verify, structureOnly };

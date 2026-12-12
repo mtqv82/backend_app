@@ -179,7 +179,13 @@ exports.create = async (req, res) => {
   if (error) return fail(res, 400, error);
   delete v.status; // phiếu mới luôn là "Đã nhận máy"
   const conn = await db.getConnection();
+  let locked = false;
   try {
+    // Khóa tuần tự việc cấp mã: 2-3 máy nhận máy cùng lúc mà đọc "mã lớn nhất" bằng FOR UPDATE sẽ tranh khóa
+    // khoảng (gap lock) và 1 máy bị Deadlock (lỗi 500). Khóa phải lấy TRƯỚC khi mở giao dịch để đọc thấy phiếu vừa lưu.
+    const [[lk]] = await conn.query("SELECT GET_LOCK('qv_repair_code', 10) AS l");
+    if (lk.l !== 1) return fail(res, 503, "Máy chủ đang bận nhận máy khác, thử lại sau vài giây.");
+    locked = true;
     await conn.beginTransaction();
     v.customer_id = await customerIdByPhone(conn, v.customer_phone);
     const keys = Object.keys(v);
@@ -204,6 +210,7 @@ exports.create = async (req, res) => {
     await conn.rollback().catch(() => {});
     res.status(500).json({ error: err.message });
   } finally {
+    if (locked) await conn.query("SELECT RELEASE_LOCK('qv_repair_code')").catch(() => {});
     conn.release();
   }
 };

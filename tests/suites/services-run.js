@@ -72,7 +72,7 @@ const ymd = (d) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate(
       console.log("--- A. Đồng bộ trên cấu trúc database thật ---");
       await admin.query(`DROP DATABASE IF EXISTS \`${REALS}\``);
       await admin.query(`CREATE DATABASE \`${REALS}\` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci`);
-      const sql = fs.readFileSync(DUMP, "utf8").split(/\r?\n/).filter((l) => !/^INSERT INTO /.test(l)).join("\n");
+      const sql = testDb.structureOnly(fs.readFileSync(DUMP, "utf8"));
       const r = spawnSync(testDb.bin("mysql.exe"), ["--no-defaults", "-h127.0.0.1", `-P${cfg.port}`, "-uroot", "--default-character-set=utf8mb4", REALS], {
         input: sql,
         encoding: "utf8",

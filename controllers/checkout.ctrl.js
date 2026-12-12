@@ -3,6 +3,27 @@ const { logMovement } = require("../services/stock");
 const { CUSTOM_CODE } = require("./service.ctrl");
 const { attachInvoice } = require("./repair.ctrl");
 const cashbook = require("./cashbook.ctrl");
+const crypto = require("crypto");
+
+/**
+ * Tạo khách mới với mã KH + 7 số ngẫu nhiên. Mã cũ lấy theo giờ + 1 số ngẫu nhiên nên 2 máy thanh toán khách mới
+ * cùng lúc có thể ra trùng mã -> lỗi 500 "Duplicate entry ... customer_code". Trùng thì thử mã khác (trong transaction
+ * của InnoDB, câu INSERT lỗi không làm hỏng cả giao dịch).
+ */
+async function insertCustomer(conn, name, phone, address, type) {
+  for (let i = 0; ; i++) {
+    const code = "KH" + String(crypto.randomInt(0, 1e7)).padStart(7, "0");
+    try {
+      const [r] = await conn.query(
+        `INSERT INTO customers (customer_code, name, phone, address, type) VALUES (?, ?, ?, ?, ?)`,
+        [code, name, phone, address, type]
+      );
+      return r.insertId;
+    } catch (e) {
+      if (e.code !== "ER_DUP_ENTRY" || !/customer_code/.test(e.message) || i >= 4) throw e;
+    }
+  }
+}
 
 exports.processCheckout = async (req, res) => {
   const connection = await db.getConnection();
@@ -91,14 +112,7 @@ exports.processCheckout = async (req, res) => {
           [rawName, cusAddress, cusType, customerId]
         );
       } else {
-        const code =
-          "KH" + String(Date.now()).slice(-6) + Math.floor(Math.random() * 10);
-        const [cusRes] = await connection.query(
-          `INSERT INTO customers (customer_code, name, phone, address, type)
-           VALUES (?, ?, ?, ?, ?)`,
-          [code, cusName, cusPhone, cusAddress, cusType]
-        );
-        customerId = cusRes.insertId;
+        customerId = await insertCustomer(connection, cusName, cusPhone, cusAddress, cusType);
       }
     } else if (rawName && rawName.toLowerCase() !== "khách lẻ") {
       // Có tên, không SĐT: hồ sơ riêng theo tên (không gộp vào "Khách lẻ"), SĐT để trống.
@@ -116,14 +130,7 @@ exports.processCheckout = async (req, res) => {
           [cusAddress, customerId]
         );
       } else {
-        const code =
-          "KH" + String(Date.now()).slice(-6) + Math.floor(Math.random() * 10);
-        const [cusRes] = await connection.query(
-          `INSERT INTO customers (customer_code, name, phone, address, type)
-           VALUES (?, ?, NULL, ?, ?)`,
-          [code, cusName, cusAddress, cusType]
-        );
-        customerId = cusRes.insertId;
+        customerId = await insertCustomer(connection, cusName, null, cusAddress, cusType);
       }
     } else {
       const [walkIn] = await connection.query(

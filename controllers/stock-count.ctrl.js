@@ -333,7 +333,13 @@ exports.create = async (req, res) => {
   const onlyInStock = b.only_in_stock !== false;
 
   const conn = await db.getConnection();
+  let locked = false;
   try {
+    // Khóa tuần tự việc cấp mã (lấy TRƯỚC khi mở giao dịch): nhiều máy lập phiếu cùng lúc mà đọc mã lớn nhất bằng
+    // FOR UPDATE sẽ tranh khóa khoảng và 1 máy bị Deadlock (lỗi 500)
+    const [[lk]] = await conn.query("SELECT GET_LOCK('qv_stockcount_code', 10) AS l");
+    if (lk.l !== 1) return fail(res, 503, "Máy chủ đang bận lập phiếu khác, thử lại sau vài giây.");
+    locked = true;
     await conn.beginTransaction();
     // Mốc thẻ kho + tồn kho đọc trong cùng 1 transaction -> cùng 1 thời điểm
     const [[mv]] = await conn.query("SELECT COALESCE(MAX(id), 0) AS n FROM stock_movements");
@@ -385,6 +391,7 @@ exports.create = async (req, res) => {
     await conn.rollback().catch(() => {});
     res.status(500).json({ error: err.message });
   } finally {
+    if (locked) await conn.query("SELECT RELEASE_LOCK('qv_stockcount_code')").catch(() => {});
     conn.release();
   }
 };
