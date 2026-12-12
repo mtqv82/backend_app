@@ -607,6 +607,25 @@ const SCHEMA = [
     indexes: [key("idx_vps_project", ["project_id", "idx"]), key("idx_vps_clip", "clip_file")],
     fks: [fk("fk_vps_project", "project_id", "video_projects", "id", "CASCADE", "CASCADE")],
   },
+  {
+    table: "devices",
+    about: "máy tính / điện thoại được kết nối máy chủ, mỗi máy 1 mã riêng (services/devices.js)",
+    columns: [
+      ID,
+      col("device_uid", "VARCHAR(64) NOT NULL COMMENT 'Mã máy tự tạo lần đầu mở app'"),
+      col("name", "VARCHAR(100) NOT NULL"),
+      col("kind", "VARCHAR(10) NOT NULL DEFAULT 'pc' COMMENT 'pc | mobile'"),
+      col("token_hash", "CHAR(64) NOT NULL COMMENT 'sha256 của mã kết nối riêng (không lưu mã gốc)'"),
+      col("status", "VARCHAR(10) NOT NULL DEFAULT 'pending' COMMENT 'pending = chờ duyệt, approved, blocked'"),
+      col("app_version", "VARCHAR(20) NULL COMMENT 'Phiên bản giao diện máy đang chạy (services/app-version.js)'"),
+      col("last_ip", "VARCHAR(64) NULL"),
+      col("user_agent", "VARCHAR(255) NULL"),
+      col("created_at", "DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP"),
+      col("approved_at", "DATETIME NULL"),
+      col("last_seen_at", "DATETIME NULL"),
+    ],
+    indexes: [uniq("uq_device_uid", "device_uid"), uniq("uq_device_token", "token_hash")],
+  },
 ];
 
 // Cột cũ code không dùng nữa nhưng có dữ liệu cần giữ: gộp sang cột mới trước khi xóa.

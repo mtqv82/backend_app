@@ -6,6 +6,8 @@ const path = require("path");
 const db = require("./config/db");
 const {
   mobileLogin,
+  register,
+  me,
   requireApiAuth,
   requireUploadAuth,
   authInfo,
@@ -38,6 +40,8 @@ const serviceRoutes = require("./routes/service.routes");
 const repairRoutes = require("./routes/repair.routes");
 const cashbookRoutes = require("./routes/cashbook.routes");
 const telegramRoutes = require("./routes/telegram.routes");
+const devicesRoutes = require("./routes/devices.routes");
+const devices = require("./services/devices");
 const errorReport = require("./services/error-report");
 const { dedupe } = require("./middlewares/dedupe");
 
@@ -49,6 +53,7 @@ const server = http.createServer(app);
 const io = new Server(server, { cors: { origin: "*" } });
 
 app.set("io", io);
+devices.setIo(io); // chặn máy -> ngắt socket ngay; báo các máy khi có máy mới xin kết nối
 
 app.use(cors());
 // Nhập Excel gửi cả file trong 1 lần (vài trăm dòng đã quá mức mặc định 100kb)
@@ -93,6 +98,8 @@ app.use("/uploads", requireUploadAuth, express.static(path.join(__dirname, "../u
 // Lỗi trả về từ /api -> báo Telegram (đặt trước mọi route /api)
 app.use("/api", errorReport.track);
 app.post("/api/auth/mobile-login", mobileLogin);
+app.post("/api/auth/register", register); // PC xin kết nối bằng mã riêng (services/devices.js)
+app.get("/api/auth/me", me);
 app.get("/api/auth/info", authInfo);
 app.use("/api", requireApiAuth);
 io.use(socketAuth);
@@ -159,6 +166,7 @@ app.use("/api/services", serviceRoutes);
 app.use("/api/repairs", repairRoutes);
 app.use("/api/cashbook", cashbookRoutes);
 app.use("/api/telegram", telegramRoutes);
+app.use("/api/devices", devicesRoutes);
 io.on("connection", (socket) => {
   console.log(`[Socket] Thiết bị kết nối: ${socket.id}`);
   socket.on("disconnect", () =>

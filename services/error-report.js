@@ -77,7 +77,7 @@ const clip = (s, n) => (s.length > n ? `${s.slice(0, n)}…` : s);
 
 function reportRequest(req, res, store) {
   const status = res.statusCode;
-  if (status < 400 || SKIP_STATUS.has(status) || res.locals.qvReplayed) return;
+  if (status < 400 || SKIP_STATUS.has(status) || res.locals.qvReplayed || res.locals.qvAuthReject) return;
   if (status < 500 && !telegram.conf().send_4xx) return;
   const apiPath = (req.originalUrl || req.url).split("?")[0].replace(/^\/api/, "");
   const msg = String(store.body?.error || store.body?.message || "").trim();
@@ -86,7 +86,7 @@ function reportRequest(req, res, store) {
   const lines = [
     head,
     `🕒 ${now()}`,
-    `💻 Máy: ${machineOf(req.socket?.remoteAddress)}`,
+    `💻 Máy: ${req.qvDevice && !req.qvDevice.server ? `${req.qvDevice.name} (${machineOf(req.socket?.remoteAddress)})` : machineOf(req.socket?.remoteAddress)}`,
     `${req.method} /api${apiPath} → ${status}`,
   ];
   if (msg) lines.push(`Báo trên app: ${clip(msg, 600)}`);

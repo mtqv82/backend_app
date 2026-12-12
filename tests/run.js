@@ -50,6 +50,7 @@ const SUITES = [
   { name: "backup", file: "backup-run.js", args: (c) => [ROOT, c.out, ...(BACKEND_ONLY ? ["--no-ui"] : [])], db: true, ui: "optional" },
   { name: "fbpost", file: "fbpost-run.js", args: (c) => [ROOT, c.out, ...(BACKEND_ONLY ? ["--no-ui"] : [])], db: true, ui: "optional" },
   { name: "dot1", file: "dot1-run.js", args: () => [ROOT], db: true },
+  { name: "dot2", file: "dot2-run.js", args: () => [ROOT], db: true },
   { name: "cost", file: "cost-run.js", args: (c) => [ROOT, c.out], db: true, ui: true },
   { name: "ui", file: "ui-run.js", args: (c) => [ROOT, c.out], db: true, ui: true },
   { name: "nav", file: "nav-run.js", args: (c) => [ROOT, c.out], db: true, ui: true },

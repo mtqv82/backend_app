@@ -189,25 +189,27 @@ async function reportTests(port) {
   check("tắt 'lỗi nhẹ': không gửi 4xx, vẫn gửi 5xx", sent.length === 1 && /LỖI MÁY CHỦ/.test(sent[0]), sent);
 }
 
-function uploadAuthTests() {
+async function uploadAuthTests() {
   console.log("--- Ảnh /uploads cần mã ---");
   const { requireUploadAuth } = require(path.join(BACKEND, "middlewares", "auth.js"));
-  const crypto = require("crypto");
-  const mobileToken = crypto.createHmac("sha256", SECRET_KEY).update(`mobile:${MOBILE_PIN}`).digest("hex");
-  const run = (ip, p, { header = "", q = "" } = {}) => {
+  const devices = require(path.join(BACKEND, "services", "devices.js"));
+  const phone = await devices.loginMobile({ uid: "phone-test-0001", ip: "192.168.250.80", ua: "Mozilla/5.0 (iPhone)" });
+  const pcToken = `d1.${"ab".repeat(32)}`;
+  await devices.register({ uid: "pc-test-0001", token: pcToken, name: "Quầy test", ip: "192.168.250.81", sharedKey: SECRET_KEY });
+  const run = async (ip, p, { header = "", q = "" } = {}) => {
     let out = "next";
-    const res = { status: (s) => ({ send: () => (out = s) }) };
-    requireUploadAuth({ socket: { remoteAddress: ip }, get: () => header, query: q ? { qv_auth: q } : {}, path: p }, res, () => {});
+    const res = { locals: {}, status: (s) => ({ send: () => (out = s) }) };
+    await requireUploadAuth({ socket: { remoteAddress: ip }, get: (h) => (h.toLowerCase() === "x-qv-auth" ? header : ""), query: q ? { qv_auth: q } : {}, path: p }, res, () => {});
     return out;
   };
   const LAN = "192.168.250.77";
-  check("máy khác không có mã: 401", run(LAN, "/warranties/a.jpg") === 401);
-  check("máy khác sai mã: 401", run(LAN, "/warranties/a.jpg", { q: "sai" }) === 401);
-  check("máy khác có mã qua ?qv_auth=: xem được", run(LAN, "/warranties/a.jpg", { q: SECRET_KEY }) === "next");
-  check("máy khác có mã qua header: xem được", run(LAN, "/ai-posts/b.jpg", { header: SECRET_KEY }) === "next");
-  check("điện thoại: xem được ảnh bảo hành", run(LAN, "/warranties/a.jpg", { q: mobileToken }) === "next");
-  check("điện thoại: không xem được ảnh AI (403)", run(LAN, "/ai-posts/b.jpg", { q: mobileToken }) === 403);
-  check("chính máy chủ: không cần mã", run("127.0.0.1", "/warranties/a.jpg") === "next");
+  check("máy khác không có mã: 401", (await run(LAN, "/warranties/a.jpg")) === 401);
+  check("máy khác sai mã: 401", (await run(LAN, "/warranties/a.jpg", { q: "sai" })) === 401);
+  check("mã chung qua ?qv_auth=: xem được (máy chưa cập nhật)", (await run(LAN, "/warranties/a.jpg", { q: SECRET_KEY })) === "next");
+  check("mã riêng của máy qua header: xem được", (await run(LAN, "/ai-posts/b.jpg", { header: pcToken })) === "next");
+  check("điện thoại: xem được ảnh bảo hành", (await run(LAN, "/warranties/a.jpg", { q: phone.token })) === "next");
+  check("điện thoại: không xem được ảnh AI (403)", (await run(LAN, "/ai-posts/b.jpg", { q: phone.token })) === 403);
+  check("chính máy chủ: không cần mã", (await run("127.0.0.1", "/warranties/a.jpg")) === "next");
 }
 
 const imgs = (v) => (typeof v === "string" ? JSON.parse(v) : v || []);
@@ -290,7 +292,7 @@ function sourceChecks() {
     await reportTests(port);
     await dedupeTests(port);
     await phoneTests(port);
-    uploadAuthTests();
+    await uploadAuthTests();
     await warrantyUploadTests(port, tmpDir);
     sourceChecks();
     check("lan-config.json THẬT không bị đổi", (fs.existsSync(REAL_CONFIG) ? fs.readFileSync(REAL_CONFIG, "utf8") : null) === realConfigBefore);
