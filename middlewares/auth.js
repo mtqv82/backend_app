@@ -200,6 +200,8 @@ async function requireUploadAuth(req, res, next) {
 /** Thông tin mã — chỉ trả cho chính máy chủ để admin xem/chia sẻ. */
 function authInfo(req, res) {
   if (!isLoopback(ipOf(req))) {
+    // Máy trạm hỏi để biết mình có phải máy chủ không (trang Cài đặt): từ chối là đúng, không báo lỗi lên Telegram
+    res.locals.qvNoReport = true;
     return res.status(403).json({ ok: false, error: "Chỉ xem được trên máy chủ." });
   }
   const a = db.getConfig().auth || {};
