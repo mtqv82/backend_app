@@ -210,7 +210,7 @@ async function startRelease({ chatId }) {
 async function runRelease(chatId) {
   const r = await deps.release({ chatId });
   if (!r.ok) return `❌ Chưa phát hành được: ${r.text}`;
-  return "🚀 Đã bắt đầu phát hành (kéo code, tăng version, build .exe, copy sang XAMPP).\nMáy chủ sẽ khởi động lại một lần giữa chừng. Mất khoảng vài phút, xong sẽ nhắn kết quả vào đây.";
+  return "🚀 Đã bắt đầu phát hành: chạy 3_Phat_Hanh_Ban_Moi.bat. Xong sẽ nhắn kết quả vào đây.";
 }
 
 // ---------- Lệnh cần xác nhận ----------
@@ -220,7 +220,7 @@ const DANGER = {
   khoidonglai: { ask: "Khởi động lại máy chủ? Các máy đang dùng sẽ mất kết nối khoảng 10–30 giây.", run: runRestart },
   capnhat: { ask: "Tải bản mới (git pull) rồi khởi động lại máy chủ?", run: runUpdate },
   phathanh: {
-    ask: "Phát hành bản mới cho máy nhân viên?\nSẽ: git pull src + backend, tăng số phiên bản, khởi động lại máy chủ (mất kết nối 10–30 giây), build file .exe rồi copy sang XAMPP. Mất vài phút.",
+    ask: "Phát hành bản mới? Sẽ chạy file 3_Phat_Hanh_Ban_Moi.bat (máy chủ có thể mất kết nối 10–30 giây).",
     run: runRelease,
   },
 };
