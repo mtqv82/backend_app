@@ -1,6 +1,6 @@
 // TRỢ LÝ AI: hỏi đáp, phân tích doanh thu / kho / công nợ trên dữ liệu thật của cửa hàng.
-// - Hai nhà cung cấp: Claude (Anthropic) và OpenAI. Chọn 1 bên chính; bên chính lỗi / hết tiền / quá tải
-//   thì tự chuyển sang bên còn lại (nếu bật "tự chuyển" và bên đó có key).
+// - Ba nhà cung cấp: Claude (Anthropic), OpenAI và Gemini (Google). Chọn 1 bên chính; bên chính lỗi / hết tiền / quá tải
+//   thì tự chuyển sang bên còn lại có key (nếu bật "tự chuyển").
 // - API key lưu trên máy chủ (lan-config.json mục "ai"), không bao giờ gửi về trình duyệt.
 // - % còn lại: người dùng nhập số dư đã nạp ($), máy chủ cộng dồn chi phí ước tính theo token của từng câu hỏi.
 //   (Claude / OpenAI không cho API key thường đọc số dư thật, nên đây là số ước tính.)
@@ -11,13 +11,15 @@ const path = require("path");
 const db = require("../config/db");
 const claude = require("../services/ai-claude");
 const openai = require("../services/ai-openai");
+const gemini = require("../services/ai-gemini");
 const images = require("../services/ai-images");
 const fb = require("../services/facebook");
 const { SYSTEM, AiError } = require("../services/ai-prompt");
 
 const CONFIG_PATH = path.join(__dirname, "..", "..", "lan-config.json");
-const PROVIDERS = { claude, openai };
-const NAMES = { claude: "Claude", openai: "OpenAI" };
+const PROVIDERS = { claude, openai, gemini };
+const NAMES = { claude: "Claude", openai: "OpenAI", gemini: "Gemini" };
+const PNAMES = Object.keys(PROVIDERS);
 const EFFORTS = ["low", "medium", "high"];
 const MAX_HISTORY = 40;
 
@@ -28,11 +30,12 @@ function aiConf() {
   const legacy = {};
   if (!raw.claude) for (const k of ["api_key", "model", "effort"]) if (raw[k]) legacy[k] = raw[k];
   return {
-    primary: raw.primary === "openai" ? "openai" : "claude",
+    primary: PNAMES.includes(raw.primary) ? raw.primary : "claude",
     failover: raw.failover !== false,
     mask_customers: raw.mask_customers !== false,
     claude: { model: "claude-opus-5-5", effort: "medium", balance_usd: 0, spent_usd: 0, ...legacy, ...(raw.claude || {}) },
     openai: { model: "", effort: "", price_in: 0, price_out: 0, balance_usd: 0, spent_usd: 0, ...(raw.openai || {}) },
+    gemini: { model: "gemini-2.5-flash", effort: "", price_in: 0, price_out: 0, balance_usd: 0, spent_usd: 0, ...(raw.gemini || {}) },
     // Fanpage + mẫu bài đăng (controllers/ai-post.ctrl.js). Phải trả về ở đây để lưu cài đặt AI không làm mất.
     facebook: raw.facebook && typeof raw.facebook === "object" ? raw.facebook : {},
     fb_template: typeof raw.fb_template === "string" ? raw.fb_template : "",
@@ -40,7 +43,7 @@ function aiConf() {
 }
 function saveAiConf(conf) {
   const config = db.getConfig();
-  for (const p of ["claude", "openai"]) {
+  for (const p of PNAMES) {
     for (const k of Object.keys(conf[p])) if (conf[p][k] === undefined || conf[p][k] === "") delete conf[p][k];
   }
   config.ai = conf;
@@ -48,6 +51,13 @@ function saveAiConf(conf) {
 }
 
 const hasKey = (p, c) => !!c[p].api_key || (p === "claude" && !!process.env.ANTHROPIC_API_KEY);
+/** Thứ tự thử: bên chính (nếu có key) rồi các bên còn lại có key (khi bật "tự chuyển"); bên chính chưa có key thì dùng bên khác có key */
+function providerOrder(conf) {
+  const others = PNAMES.filter((x) => x !== conf.primary && hasKey(x, conf));
+  if (!hasKey(conf.primary, conf)) return others.length ? (conf.failover ? others : [others[0]]) : [conf.primary];
+  return conf.failover ? [conf.primary, ...others] : [conf.primary];
+}
+const anyKey = (conf) => PNAMES.some((x) => hasKey(x, conf));
 function balanceInfo(pc) {
   const bal = Number(pc.balance_usd) || 0;
   const spent = Number(pc.spent_usd) || 0;
@@ -75,6 +85,7 @@ function publicConf() {
     mask_customers: c.mask_customers,
     claude: pub("claude", { effort: c.claude.effort, models: claude.MODELS }),
     openai: pub("openai", { effort: c.openai.effort || "", price_in: Number(c.openai.price_in) || 0, price_out: Number(c.openai.price_out) || 0 }),
+    gemini: pub("gemini", { effort: c.gemini.effort || "", price_in: Number(c.gemini.price_in) || 0, price_out: Number(c.gemini.price_out) || 0 }),
   };
 }
 
@@ -85,10 +96,10 @@ exports.saveConfig = (req, res) => {
   const c = aiConf();
   const money = (v) => Math.min(Math.max(Number(v) || 0, 0), 1e6);
   try {
-    if (b.primary !== undefined) c.primary = b.primary === "openai" ? "openai" : "claude";
+    if (b.primary !== undefined) c.primary = PNAMES.includes(b.primary) ? b.primary : "claude";
     if (b.failover !== undefined) c.failover = !!b.failover;
     if (b.mask_customers !== undefined) c.mask_customers = !!b.mask_customers;
-    for (const p of ["claude", "openai"]) {
+    for (const p of PNAMES) {
       const x = b[p];
       if (!x || typeof x !== "object") continue;
       if (typeof x.api_key === "string") {
@@ -98,21 +109,21 @@ exports.saveConfig = (req, res) => {
       }
       if (x.model !== undefined) {
         if (p === "claude" && !claude.MODELS.includes(x.model)) return res.status(400).json({ error: "Model Claude không hợp lệ." });
-        if (p === "openai" && (typeof x.model !== "string" || !/^[\w.:-]{0,80}$/.test(x.model)))
-          return res.status(400).json({ error: "Model OpenAI không hợp lệ." });
+        if (p !== "claude" && (typeof x.model !== "string" || !/^[\w.:-]{0,80}$/.test(x.model)))
+          return res.status(400).json({ error: `Model ${NAMES[p]} không hợp lệ.` });
         c[p].model = x.model;
       }
       if (p === "claude" && x.effort !== undefined) {
         if (!EFFORTS.includes(x.effort)) return res.status(400).json({ error: "Mức suy nghĩ không hợp lệ." });
         c.claude.effort = x.effort;
       }
-      if (p === "openai") {
+      if (p !== "claude") {
         if (x.effort !== undefined) {
-          if (!openai.EFFORTS.includes(x.effort)) return res.status(400).json({ error: "Mức suy nghĩ OpenAI không hợp lệ." });
-          c.openai.effort = x.effort;
+          if (!PROVIDERS[p].EFFORTS.includes(x.effort)) return res.status(400).json({ error: `Mức suy nghĩ ${NAMES[p]} không hợp lệ.` });
+          c[p].effort = x.effort;
         }
-        if (x.price_in !== undefined) c.openai.price_in = money(x.price_in);
-        if (x.price_out !== undefined) c.openai.price_out = money(x.price_out);
+        if (x.price_in !== undefined) c[p].price_in = money(x.price_in);
+        if (x.price_out !== undefined) c[p].price_out = money(x.price_out);
       }
       // Nhập số dư mới (vừa nạp tiền) -> đếm lại chi phí từ 0
       if (x.balance_usd !== undefined && money(x.balance_usd) !== Number(c[p].balance_usd || 0)) {
@@ -127,6 +138,7 @@ exports.saveConfig = (req, res) => {
     saveAiConf(c);
     claude.resetClient();
     openai.resetClient();
+    gemini.resetClient();
     res.json(publicConf());
   } catch (err) {
     res.status(500).json({ error: "Không ghi được lan-config.json: " + err.message });
@@ -135,7 +147,7 @@ exports.saveConfig = (req, res) => {
 
 /** Thử key của 1 bên: { provider } */
 exports.test = async (req, res) => {
-  const p = req.body?.provider === "openai" ? "openai" : "claude";
+  const p = PNAMES.includes(req.body?.provider) ? req.body.provider : "claude";
   try {
     const r = await PROVIDERS[p].test(aiConf()[p]);
     res.json({ ok: true, provider: p, ...r });
@@ -144,10 +156,11 @@ exports.test = async (req, res) => {
   }
 };
 
-/** Danh sách model OpenAI của tài khoản */
+/** Danh sách model của tài khoản (?provider=openai | gemini; mặc định openai) */
 exports.models = async (req, res) => {
   try {
-    res.json({ models: await openai.listModels(aiConf().openai) });
+    const p = req.query?.provider === "gemini" ? "gemini" : "openai";
+    res.json({ models: await PROVIDERS[p].listModels(aiConf()[p]) });
   } catch (err) {
     res.status(400).json({ error: err.message });
   }
@@ -195,10 +208,8 @@ function addSpent(provider, cost) {
 async function streamAnswer(req, res, opts) {
   const { history, onDone, ctx: extraCtx, ...runOpts } = opts;
   const conf = aiConf();
-  const other = conf.primary === "claude" ? "openai" : "claude";
-  // Bên chính chưa có key mà bên kia có: dùng thẳng bên kia, không báo "chuyển bên" mỗi câu
-  const order = !hasKey(conf.primary, conf) && hasKey(other, conf) ? [other] : [conf.primary];
-  if (conf.failover && order[0] === conf.primary && hasKey(other, conf)) order.push(other);
+  // Bên chính chưa có key mà bên khác có: dùng thẳng bên khác, không báo "chuyển bên" mỗi câu
+  const order = providerOrder(conf);
 
   res.writeHead(200, {
     "Content-Type": "text/event-stream; charset=utf-8",
@@ -220,7 +231,7 @@ async function streamAnswer(req, res, opts) {
   const errors = [];
   for (let i = 0; i < order.length; i++) {
     const p = order[i];
-    if (p === "openai" && !conf.openai.api_key) {
+    if (p !== "claude" && !conf[p].api_key) {
       errors.push(`${NAMES[p]}: chưa có API key`);
       continue;
     }
@@ -251,7 +262,7 @@ async function streamAnswer(req, res, opts) {
       // Câu bị từ chối vì nội dung: bên kia thường cũng vậy nhưng vẫn thử (nếu có)
     }
   }
-  const hint = !hasKey("claude", conf) && !hasKey("openai", conf) ? " Vào Trợ lý AI → API key & cài đặt để nhập key." : "";
+  const hint = !anyKey(conf) ? " Vào Trợ lý AI → API key & cài đặt để nhập key." : "";
   send({ t: "error", msg: errors.join(" | ") + hint });
   res.end();
 }
@@ -264,13 +275,11 @@ async function streamAnswer(req, res, opts) {
  */
 async function runAi({ onEvent = () => {}, signal, ...runOpts }) {
   const conf = aiConf();
-  const other = conf.primary === "claude" ? "openai" : "claude";
-  const order = !hasKey(conf.primary, conf) && hasKey(other, conf) ? [other] : [conf.primary];
-  if (conf.failover && order[0] === conf.primary && hasKey(other, conf)) order.push(other);
+  const order = providerOrder(conf);
   const errors = [];
   for (let i = 0; i < order.length; i++) {
     const p = order[i];
-    if (p === "openai" && !conf.openai.api_key) {
+    if (p !== "claude" && !conf[p].api_key) {
       errors.push(`${NAMES[p]}: chưa có API key`);
       continue;
     }
@@ -284,7 +293,7 @@ async function runAi({ onEvent = () => {}, signal, ...runOpts }) {
       errors.push(`${NAMES[p]}: ${err.message}`);
     }
   }
-  const hint = !hasKey("claude", conf) && !hasKey("openai", conf) ? " Vào Trợ lý AI → API key & cài đặt để nhập key." : "";
+  const hint = !anyKey(conf) ? " Vào Trợ lý AI → API key & cài đặt để nhập key." : "";
   throw new AiError(errors.join(" | ") + hint);
 }
 
@@ -300,9 +309,8 @@ exports.chat = async (req, res) => {
 /** Tóm tắt cấu hình AI cho mục khác (không lộ key) */
 function aiSummary() {
   const c = aiConf();
-  const other = c.primary === "claude" ? "openai" : "claude";
-  const use = !hasKey(c.primary, c) && hasKey(other, c) ? other : c.primary;
-  return { ready: hasKey("claude", c) || hasKey("openai", c), provider: use, model: c[use].model || "" };
+  const use = providerOrder({ ...c, failover: false })[0];
+  return { ready: anyKey(c), provider: use, model: c[use].model || "" };
 }
 
 exports.streamAnswer = streamAnswer;
