@@ -3,6 +3,7 @@ const router = express.Router();
 const ctrl = require("../controllers/purchase.ctrl");
 
 router.get("/stock-movements", ctrl.getStockMovements);
+router.get("/sellers", ctrl.getSellers);
 router.get("/", ctrl.getPurchases);
 router.post("/", ctrl.createPurchase);
 router.get("/:id", ctrl.getPurchaseById);

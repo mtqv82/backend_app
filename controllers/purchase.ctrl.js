@@ -75,7 +75,34 @@ exports.getPurchases = async (req, res) => {
   }
 };
 
-exports.getPurchaseById = async (req, res) => {
+// Người bán đã từng thu mua (gợi ý khi gõ tên / số điện thoại ở phiếu thu mua); mỗi người một dòng, lấy thông tin mới nhất
+exports.getSellers = async (req, res) => {
+  try {
+    const [rows] = await db.query(
+      `SELECT partner_name, partner_phone, partner_id_card, partner_address
+       FROM purchase_orders WHERE type = 'BUYBACK' AND status <> 'CANCELLED'
+       ORDER BY id DESC LIMIT 2000`,
+    );
+    const seen = new Set();
+    const out = [];
+    for (const r of rows) {
+      const key = `${String(r.partner_name || "").trim().toLowerCase()}|${String(r.partner_phone || "").replace(/\D/g, "")}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push({
+        name: r.partner_name,
+        phone: r.partner_phone || "",
+        id_card: r.partner_id_card || "",
+        address: r.partner_address || "",
+      });
+    }
+    res.json(out);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+};
+
+exports.getPurchaseById =async (req, res) => {
   try {
     const [[po]] = await db.query("SELECT * FROM purchase_orders WHERE id = ?", [req.params.id]);
     if (!po) return res.status(404).json({ error: "Không tìm thấy phiếu." });
