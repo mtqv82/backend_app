@@ -60,6 +60,12 @@ exports.addWarranty = async (req, res) => {
       io.emit("update-warranty-info", newRows[0]);
     }
 
+    require("../services/notify").activity(req, {
+      type: "bao-hanh",
+      title: `Nhận bảo hành ${ticket_code}: ${product_name || "?"}`,
+      body: `Khách: ${customer_name || "?"}${customer_phone ? ` · ${customer_phone}` : ""}${issue_description ? `\nLỗi: ${String(issue_description).slice(0, 200)}` : ""}`,
+      link: "page-warranties",
+    });
     res.json({
       id: result.insertId,
       ticket_code,

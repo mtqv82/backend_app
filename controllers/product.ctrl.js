@@ -100,6 +100,12 @@ exports.addProduct = async (req, res) => {
     }
 
     await conn.commit();
+    require("../services/notify").activity(req, {
+      type: "san-pham",
+      title: `Thêm sản phẩm: ${name}`,
+      body: `Mã: ${sku} · Tồn: ${finalStock}${retailPrice ? ` · Giá lẻ: ${Number(String(retailPrice).replace(/\D/g, "")).toLocaleString("vi-VN")}đ` : ""}`,
+      link: "page-inventory",
+    });
     res.json({ id: result.insertId, message: "Đã thêm sản phẩm thành công" });
   } catch (err) {
     await conn.rollback();

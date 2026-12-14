@@ -205,6 +205,12 @@ exports.create = async (req, res) => {
     await conn.commit();
     const row = await loadOne(db, id);
     notify(req, id);
+    require("../services/notify").activity(req, {
+      type: "sua-chua",
+      title: `Nhận máy sửa ${row.code}: ${row.device}`,
+      body: `Khách: ${row.customer_name}${row.customer_phone ? ` · ${row.customer_phone}` : ""}${row.issue ? `\nLỗi: ${String(row.issue).slice(0, 200)}` : ""}`,
+      link: "page-services",
+    });
     res.json({ ok: true, ticket: out(row) });
   } catch (err) {
     await conn.rollback().catch(() => {});

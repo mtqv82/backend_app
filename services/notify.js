@@ -93,6 +93,22 @@ async function notify({ level = "info", type = "khac", title, body = "", link = 
   }
 }
 
+/**
+ * Báo "máy nào vừa làm gì" (bán đơn, thêm sản phẩm, nhận bảo hành, nhận sửa...): chuông trên mọi máy + Telegram.
+ * Chỉ báo cho các máy KHÁC không cần — mọi máy đều thấy, thông báo ghi rõ tên máy + IP. Không bao giờ ném lỗi.
+ */
+function activity(req, { type, title, body = "", link = null, telegram: tg = true }) {
+  try {
+    const r = readerOf(req);
+    const ip = String(req?.ip || req?.socket?.remoteAddress || "").replace(/^::ffff:/, "");
+    const by = ip && !String(r.name).includes(ip) ? `${r.name} (${ip})` : r.name;
+    return notify({ level: "info", type, title, body, link, by, telegram: tg });
+  } catch (e) {
+    console.warn(`[Thông báo] activity: ${e.message}`);
+    return Promise.resolve(null);
+  }
+}
+
 /** Danh sách cho 1 máy: đang chờ (chưa xử lý) + 20 cái đã xử lý gần đây; kèm đã đọc / chưa */
 async function list(reader) {
   await ready();
@@ -198,32 +214,13 @@ async function cleanup() {
   return a.affectedRows || 0;
 }
 // ---------- Tóm tắt mỗi sáng (sau 8h, mỗi loại tối đa 1 thông báo / ngày) ----------
-// Hàng sắp hết (mức ở Cài đặt), phiếu sửa quá ngày hẹn trả, hóa đơn nợ quá 30 ngày.
+// Phiếu sửa quá ngày hẹn trả, hóa đơn nợ quá 30 ngày.
 // Mọi máy đều chạy việc nền nhưng dùng chung 1 database: GET_LOCK để chỉ 1 máy gửi.
 const DIGEST_HOUR = 8;
 const DEBT_DAYS = 30;
 const fmtMoney = (n) => Math.round(Number(n) || 0).toLocaleString("vi-VN");
 const DIGESTS = [
-  {
-    type: "ton-kho",
-    async build() {
-      let th = 3;
-      try {
-        const [[s]] = await db.query("SELECT low_stock_limit FROM store_settings WHERE id = 1");
-        if (s && s.low_stock_limit !== null && s.low_stock_limit !== undefined) th = Number(s.low_stock_limit) || 0;
-      } catch { /* chưa có cột: mặc định 3 */ }
-      if (th <= 0) return null;
-      const [[c]] = await db.query("SELECT COUNT(*) n FROM products WHERE stock > 0 AND stock <= ?", [th]);
-      if (!Number(c.n)) return null;
-      const [top] = await db.query("SELECT name, stock FROM products WHERE stock > 0 AND stock <= ? ORDER BY stock, name LIMIT 5", [th]);
-      return {
-        level: "warning",
-        title: `${c.n} sản phẩm sắp hết hàng (còn ≤ ${th})`,
-        body: top.map((p) => `• ${p.name}: còn ${p.stock}`).join("\n") + (c.n > top.length ? `\n… và ${c.n - top.length} món khác` : ""),
-        link: "page-inventory",
-      };
-    },
-  },
+  // (Đã bỏ tóm tắt "sắp hết hàng": quá nhiều sản phẩm tồn thấp nên thông báo không còn giá trị.)
   {
     type: "sua-qua-hen",
     async build() {
@@ -313,4 +310,4 @@ function startJobs() {
   jobTimer.unref?.();
 }
 
-module.exports = { notify, list, markRead, handle, readers, readerOf, remindTick, digestTick, cleanup, startJobs, setIo, LEVELS, ready };
+module.exports = { notify, activity, list, markRead, handle, readers, readerOf, remindTick, digestTick, cleanup, startJobs, setIo, LEVELS, ready };

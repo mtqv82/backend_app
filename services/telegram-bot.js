@@ -64,6 +64,8 @@ const HELP = [
   "/loi – 10 lỗi gần nhất",
   "/may – các máy kết nối",
   "/ton <tên hoặc mã> – tra tồn kho",
+  "/baohanh [tên/mã/sđt] – các đơn bảo hành đang xử lý (hoặc tra 1 đơn)",
+  "/suachua [tên/mã/sđt] – các phiếu sửa dịch vụ chưa trả máy (hoặc tra 1 phiếu)",
   "/thongbao <nội dung> – nhắn chuông cho mọi máy",
   "/id – xem ID Telegram của bạn",
   "",
@@ -162,6 +164,68 @@ async function cmdRevenue() {
   const [t, y, m] = await Promise.all([q(day0, now), q(yest, day0), q(month0, now)]);
   const line = (name, r) => `${name}: ${money(r.total)} (${r.n} đơn${Number(r.debt) ? `, nợ ${money(r.debt)}` : ""})`;
   return ["💰 DOANH THU", `🕒 ${timeText()}`, line("Hôm nay", t), line("Hôm qua", y), line(`Tháng ${now.getMonth() + 1}`, m)].join("\n");
+}
+
+const dm = (x) => {
+  const t = new Date(x);
+  return `${p2(t.getDate())}/${p2(t.getMonth() + 1)}`;
+};
+const likeAll = (cols, q, args) => {
+  args.push(...cols.map(() => `%${q}%`));
+  return `(${cols.map((c) => `${c} LIKE ?`).join(" OR ")})`;
+};
+
+async function cmdWarranty(q) {
+  q = String(q || "").trim().slice(0, 60);
+  const args = [];
+  const where = ["COALESCE(status,'') <> 'Đã trả khách'"];
+  if (q) where.push(likeAll(["ticket_code", "customer_name", "customer_phone", "product_name", "serial_number"], q, args));
+  const [[c]] = await db.query(`SELECT COUNT(*) n FROM warranties WHERE ${where.join(" AND ")}`, args);
+  if (!Number(c.n)) return q ? `Không có đơn bảo hành nào đang xử lý khớp "${q}".` : "✅ Không có đơn bảo hành nào đang xử lý.";
+  const [rows] = await db.query(
+    `SELECT ticket_code, customer_name, customer_phone, product_name, issue_description, status, receive_date
+     FROM warranties WHERE ${where.join(" AND ")} ORDER BY receive_date DESC LIMIT 15`,
+    args,
+  );
+  return [
+    `🛡 ĐƠN BẢO HÀNH ĐANG XỬ LÝ${q ? ` ("${q}")` : ""}: ${c.n}`,
+    ...rows.map(
+      (r) =>
+        `\n${r.ticket_code} · ${r.status || "?"} · nhận ${dm(r.receive_date)}\n${r.product_name || "?"} – ${r.customer_name || "?"}${r.customer_phone ? ` ${r.customer_phone}` : ""}` +
+        `${r.issue_description ? `\nLỗi: ${String(r.issue_description).slice(0, 80)}` : ""}`,
+    ),
+    ...(c.n > rows.length ? [`\n… và ${c.n - rows.length} đơn khác`] : []),
+  ].join("\n");
+}
+
+const REPAIR_ST = { RECEIVED: "Đã nhận máy", REPAIRING: "Đang sửa", DONE: "Sửa xong, chờ trả" };
+async function cmdRepairs(q) {
+  q = String(q || "").trim().slice(0, 60);
+  const args = [];
+  const where = ["r.status IN ('RECEIVED','REPAIRING','DONE')"];
+  if (q) where.push(likeAll(["r.code", "r.customer_name", "r.customer_phone", "r.device", "r.device_serial"], q, args));
+  const [[c]] = await db.query(`SELECT COUNT(*) n FROM repair_tickets r WHERE ${where.join(" AND ")}`, args);
+  if (!Number(c.n)) return q ? `Không có phiếu sửa nào chưa trả khớp "${q}".` : "✅ Không có phiếu sửa nào đang ở tiệm.";
+  const [rows] = await db.query(
+    `SELECT r.code, r.customer_name, r.customer_phone, r.device, r.issue, r.status, r.promised_at, r.estimate
+     FROM repair_tickets r WHERE ${where.join(" AND ")}
+     ORDER BY FIELD(r.status, 'DONE', 'REPAIRING', 'RECEIVED'), r.promised_at IS NULL, r.promised_at, r.id DESC LIMIT 15`,
+    args,
+  );
+  const today = new Date();
+  today.setHours(0, 0, 0, 0);
+  return [
+    `🔧 PHIẾU SỬA CHƯA TRẢ MÁY${q ? ` ("${q}")` : ""}: ${c.n}`,
+    ...rows.map((r) => {
+      const late = r.promised_at && r.status !== "DONE" && new Date(r.promised_at) < today;
+      return (
+        `\n${late ? "⏰ " : ""}${r.code} · ${REPAIR_ST[r.status] || r.status}${r.promised_at ? ` · hẹn ${dm(r.promised_at)}${late ? " (QUÁ HẠN)" : ""}` : ""}` +
+        `\n${r.device || "?"} – ${r.customer_name || "?"}${r.customer_phone ? ` ${r.customer_phone}` : ""}` +
+        `${r.issue ? `\nLỗi: ${String(r.issue).slice(0, 80)}` : ""}${Number(r.estimate) ? `\nBáo giá: ${money(r.estimate)}` : ""}`
+      );
+    }),
+    ...(c.n > rows.length ? [`\n… và ${c.n - rows.length} phiếu khác`] : []),
+  ].join("\n");
 }
 
 async function cmdBroadcast(text, from) {
@@ -317,6 +381,10 @@ async function onMessage(msg) {
         return await reply(chatId, await cmdDevices());
       case "ton":
         return await reply(chatId, await cmdStock(arg));
+      case "baohanh":
+        return await reply(chatId, await cmdWarranty(arg));
+      case "suachua":
+        return await reply(chatId, await cmdRepairs(arg));
       case "thongbao":
         return await reply(chatId, await cmdBroadcast(arg, msg.from || {}), { reply_to_message_id: msg.message_id });
       case "doanhthu": {

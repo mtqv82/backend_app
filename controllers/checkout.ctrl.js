@@ -298,6 +298,15 @@ exports.processCheckout = async (req, res) => {
     await connection.commit();
     if (repair) req.app.get("io")?.emit("repairs:changed", { id: repair.id, client: "" });
     if (cashIn) cashbook.notify(req);
+    {
+      const names = cart.slice(0, 3).map((i) => `• ${i.name} x${Number(i.qty) || 1}`).join("\n");
+      require("../services/notify").activity(req, {
+        type: "don-hang",
+        title: `Đơn mới HĐ #${invoiceId}: ${finalTotal.toLocaleString("vi-VN")}đ – ${cusName}`,
+        body: `${names}${cart.length > 3 ? `\n… và ${cart.length - 3} món khác` : ""}${debtAmount > 0 ? `\nGhi nợ: ${debtAmount.toLocaleString("vi-VN")}đ` : ""}`,
+        link: "page-pos",
+      });
+    }
     res.json({
       repairCode: repair?.code || null,
       paidAmount: finalTotal - debtAmount,
