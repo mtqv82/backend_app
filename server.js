@@ -220,6 +220,7 @@ function startBackendServer() {
     require("./services/backup").startSchedule(); // tự sao lưu hằng ngày (Cài đặt → Sao lưu)
     notify.startJobs(); // nhắc thông báo khẩn chưa xử lý qua Telegram + dọn thông báo cũ
     require("./services/telegram-bot").start(); // nhận lệnh từ Telegram (khi bật trong Cài đặt)
+    require("./services/pm2-log-watch").start(); // log của pm2 có dòng mới -> gửi Telegram (chỉ khi chạy bằng pm2)
   });
   return server;
 }

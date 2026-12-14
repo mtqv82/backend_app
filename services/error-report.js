@@ -81,6 +81,18 @@ function deliver(key, title, text) {
   }, DEDUPE_MS).unref?.();
 }
 
+// Các dòng console.error đã in ra (pm2 ghi chúng vào log): services/pm2-log-watch.js không gửi lại lần 2
+const printed = new Map(); // dòng -> mốc giờ
+function markPrinted(text) {
+  const t = Date.now();
+  for (const l of String(text).split("\n")) {
+    const k = l.trim();
+    if (k) printed.set(k, t);
+  }
+  if (printed.size > 2000) for (const [k, at] of printed) if (t - at > 120000 || printed.size > 2000) printed.delete(k);
+}
+const wasReported = (line) => printed.has(line);
+
 const clip = (s, n) => (s.length > n ? `${s.slice(0, n)}…` : s);
 
 function reportRequest(req, res, store) {
@@ -131,6 +143,7 @@ function hookConsole() {
     orig(...args);
     try {
       const text = util.format(...args);
+      markPrinted(text);
       const store = als.getStore();
       if (store) {
         if (store.logs.length < 10) store.logs.push(text);
@@ -174,4 +187,4 @@ function init() {
   sendCrashLog();
 }
 
-module.exports = { init, track, scrub, sendCrashLog, recentErrors };
+module.exports = { init, track, scrub, sendCrashLog, recentErrors, wasReported };

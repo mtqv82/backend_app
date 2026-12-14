@@ -26,6 +26,8 @@ function conf() {
     enabled: c.enabled !== false,
     send_4xx: c.send_4xx !== false,
     commands: c.commands === true,
+    pm2_logs: c.pm2_logs !== false,
+    pm2_out: c.pm2_out !== false,
     owners: Array.isArray(c.owners) ? c.owners.map(String).filter((x) => /^\d{3,20}$/.test(x)) : [],
   };
 }
