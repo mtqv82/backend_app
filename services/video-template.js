@@ -1157,6 +1157,7 @@ async function exportProject(pid, body) {
   const skipEmpty = body?.skip_empty === true;
   exportSpec(ctx, { skipEmpty }); // kiểm tra trước: cảnh trống, chữ chưa điền...
   const id = ctx.p.id;
+  if (exporting.get(id)?.state === "running") fail("Đang xuất video của dự án này, chờ xong rồi thử lại.", 409); // máy khác đang xuất dở: xuất thêm dự án KHÁC thì xếp hàng chờ
   const aspects = [ctx.settings.aspect, ...ctx.settings.more_aspects];
   const b = { ids: [], aspects, step: 0, files: [], state: "running", error: "", skipEmpty, stop: false };
   await exportStep(id, b); // máy đang bận xuất -> báo lỗi, lô cũ (nếu đang chạy) giữ nguyên
@@ -1170,15 +1171,22 @@ async function exportStep(pid, b) {
   const aspect = b.aspects[b.step];
   const spec = exportSpec(ctx, { skipEmpty: b.skipEmpty, aspect, suffix: b.aspects.length > 1 });
   const job = await video.render(spec, {
+    notify: false, // báo 1 lần khi cả lô xong (bên dưới), không báo từng khung
     onDone: async (j) => {
       b.files.push({ aspect, file: j.name });
       await db.query("UPDATE video_projects SET status = 'DONE', output_file = ?, output_files = ? WHERE id = ?", [b.files[0].file, JSON.stringify(b.files), pid]);
     },
     onEnd: (j) => {
       if (exporting.has(pid) && exporting.get(pid) !== b) return; // đã có lô mới hơn
-      if (j.state !== "done") return Object.assign(b, { state: j.state, error: j.error || "" });
+      if (j.state !== "done") {
+        video.notifyJob(j);
+        return Object.assign(b, { state: j.state, error: j.error || "" });
+      }
       b.step++;
-      if (b.step >= b.aspects.length) return (b.state = "done");
+      if (b.step >= b.aspects.length) {
+        video.notifyJob({ ...j, name: b.files.length > 1 ? `${b.files.length} file (${b.files.map((f) => f.file).join(", ")})` : j.name });
+        return (b.state = "done");
+      }
       if (b.stop) return Object.assign(b, { state: "cancelled", error: "Đã hủy." });
       exportStep(pid, b).catch((e) => Object.assign(b, { state: "error", error: e.message }));
     },
@@ -1188,11 +1196,12 @@ async function exportStep(pid, b) {
 
 /** Trạng thái lô xuất cho giao diện: như việc xuất của services/video.js (+ đang xuất file thứ mấy / khung nào) */
 function batchStatus(b) {
-  const st = video.status();
-  const cur = st.id && st.id === b.ids[b.ids.length - 1] ? st : null;
+  const lastId = b.ids[b.ids.length - 1];
+  const st = lastId ? video.status(lastId) : { state: "idle" };
+  const cur = st.id && st.id === lastId ? st : null;
   const i = Math.min(b.step, b.aspects.length - 1);
-  const out = { state: b.state, step: i + 1, of: b.aspects.length, aspect: b.aspects[i], files: b.files };
-  if (b.state === "running") Object.assign(out, { percent: cur?.state === "running" ? cur.percent : 0, eta: cur?.state === "running" ? cur.eta : null });
+  const out = { state: b.state, job_id: lastId || null, step: i + 1, of: b.aspects.length, aspect: b.aspects[i], files: b.files };
+  if (b.state === "running") Object.assign(out, { percent: cur?.state === "running" ? cur.percent : 0, eta: cur?.state === "running" ? cur.eta : null, ahead: cur?.state === "queued" ? cur.ahead : 0 });
   else if (b.state !== "done") out.error = b.error;
   return out;
 }

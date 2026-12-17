@@ -42,6 +42,14 @@ router.post("/projects/:id/previews", tpl.queuePreviews);
 router.post("/projects/:id/draft", tpl.requestDraft);
 router.get("/projects/:id/draft", tpl.draftFile);
 router.post("/projects/:id/export", tpl.exportProject);
+// Duyệt video thô (AI xem, báo lỗi, hướng dẫn quay lại)
+router.get("/review", tpl.reviewStatus);
+router.post("/review", tpl.reviewStart);
+router.post("/review/cancel", tpl.reviewCancel);
+// AI làm video (video thô + mẫu + yêu cầu -> bản dựng)
+router.get("/compose", tpl.composeStatus);
+router.post("/compose", tpl.composeStart);
+router.post("/compose/cancel", tpl.composeCancel);
 // AI làm giúp: sản phẩm -> chữ, kho clip, AI xếp clip vào cảnh
 router.get("/products", tpl.searchProducts);
 router.put("/projects/:id/product", tpl.setProduct);

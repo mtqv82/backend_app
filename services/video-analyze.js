@@ -22,6 +22,8 @@ const FRAME_SIZE = 768;
 const SCENE_TH = 0.27; // độ khác giữa 2 khung liền nhau (0..1) để coi là chuyển cảnh
 const MIN_SCENE = 0.5; // cảnh ngắn hơn (chớp sáng, máy tìm nhầm) gộp vào cảnh trước
 const FRAME_GAP = 4; // cảnh dài: cứ ~4 giây thêm 1 ảnh (trong giới hạn MAX_FRAMES)
+const FALLBACK_MIN = 12; // video dài hơn mức này mà không tìm được chỗ cắt nào -> chia theo thời gian
+const FALLBACK_EVERY = 2; // giây mỗi đoạn nhỏ khi chia theo thời gian (chỉ để lấy ảnh dày; AI tự quyết ranh giới cảnh thật)
 const SHOTS = ["Cận", "Cận tay cầm", "Trung", "Toàn", "Từ trên xuống", "Góc thấp", "Quay màn hình", "Mặt người nói"];
 
 const fail = (msg, status = 400) => {
@@ -111,6 +113,41 @@ function buildScenes(cuts, duration) {
     scenes = [...scenes.slice(0, a), { start: scenes[a].start, end: scenes[a + 1].end }, ...scenes.slice(a + 2)];
   }
   return scenes;
+}
+
+/** "12, 20.5, 1:05" -> mốc giây (bỏ mốc ngoài video, sắp xếp, bỏ trùng). Rỗng / sai -> [] */
+function parseMarks(text, duration) {
+  const out = [];
+  for (const tok of String(text ?? "").split(/[\s,;]+/).filter(Boolean)) {
+    const m = /^(?:(\d+):)?(\d+(?:\.\d+)?)$/.exec(tok);
+    if (!m) continue;
+    const t = (m[1] ? Number(m[1]) * 60 : 0) + Number(m[2]);
+    if (t > 0 && t < duration) out.push(r2(t));
+  }
+  return [...new Set(out)].sort((a, b) => a - b);
+}
+
+/**
+ * Cách chia cảnh: split = { mode: "auto" } (máy tự tìm chỗ cắt) | { mode: "marks", marks: "5, 12.5, 1:05" } (người dùng tự ghi mốc cắt)
+ * | { mode: "even", every: 5 } (chia đều mỗi N giây). Tự động mà không tìm được chỗ cắt nào (quay 1 mạch, chuyển cảnh mượt)
+ * thì chia theo thời gian để AI vẫn có nhiều đoạn để xem. -> { scenes, how }
+ */
+async function resolveScenes(file, duration, split, opts = {}) {
+  const mode = split?.mode;
+  if (mode === "marks") return { scenes: buildScenes(parseMarks(split.marks, duration), duration), how: "marks" };
+  if (mode === "even") {
+    const every = clamp(num(split.every, FALLBACK_EVERY), 2, 60);
+    const marks = [];
+    for (let t = every; t < duration - MIN_SCENE; t += every) marks.push(t);
+    return { scenes: buildScenes(marks, duration), how: "even" };
+  }
+  const found = await scenesOf(file, duration, opts);
+  if (found.length === 1 && duration >= FALLBACK_MIN) {
+    const n = clamp(Math.round(duration / FALLBACK_EVERY), 2, MAX_SCENES);
+    const marks = Array.from({ length: n - 1 }, (_, i) => (duration * (i + 1)) / n);
+    return { scenes: buildScenes(marks, duration), how: "time" };
+  }
+  return { scenes: found, how: "auto" };
 }
 
 /** Ảnh cần lấy: mỗi cảnh ít nhất 1 ảnh (giữa cảnh); còn chỗ thì thêm cho cảnh dài (~FRAME_GAP giây 1 ảnh) */
@@ -251,11 +288,16 @@ const TOOL = {
   },
 };
 
-function buildPrompt({ file, info, scenes, frames, hint }) {
+function buildPrompt({ file, info, scenes, frames, hint, how = "auto" }) {
   const fr = (i) => frames.map((f, k) => (f.scene === i ? k + 1 : 0)).filter(Boolean);
   const lines = [
     `Video mẫu: "${pretty(file)}" — dài ${s1(info.duration)} giây, ${info.width}x${info.height} (gần khung ${closestAspect(info.width, info.height)}), ${info.audio ? "có tiếng" : "không có tiếng"}.`,
-    `Máy tìm được ${scenes.length} cảnh (giây):`,
+    {
+      auto: `Máy tìm được ${scenes.length} cảnh (giây):`,
+      marks: `Người dùng tự ghi mốc cắt, chia thành ${scenes.length} cảnh (giây):`,
+      even: `Người dùng chọn chia đều thành ${scenes.length} đoạn (giây), KHÔNG phải chỗ cắt thật:`,
+      time: `Máy KHÔNG tìm được chỗ cắt nào (video quay liền mạch hoặc chuyển cảnh mượt). Máy chỉ chia tạm ${scenes.length} đoạn nhỏ đều nhau (giây) để lấy ảnh; đây KHÔNG phải cảnh thật. HÃY TỰ XÁC ĐỊNH CẢNH THẬT: xem lần lượt các ảnh, cảnh mới bắt đầu khi hành động / tư thế / vị trí nhân vật / góc máy / phông nền đổi rõ rệt; gộp các đoạn liên tiếp cùng 1 hành động thành 1 cảnh (ref_start / ref_end phải trùng mốc đầu / cuối đoạn). Mỗi cảnh chỉ chứa 1 hành động, không để hành động của cảnh sau lọt vào cảnh trước:`,
+    }[how],
     ...scenes.map((s, i) => `${i + 1}. ${s1(s.start)} - ${s1(s.end)} (${s1(s.end - s.start)} giây) — ảnh ${fr(i).join(", ")}`),
     `${frames.length} ảnh gửi kèm theo đúng thứ tự: ${frames.map((f, k) => `ảnh ${k + 1} ở giây ${s1(f.t)}`).join("; ")}.`,
   ];
@@ -328,6 +370,9 @@ async function start(body, { onDone } = {}) {
   if (!info.width) fail("File này không có hình.");
   if (!info.duration) fail("Không đọc được độ dài video mẫu.");
   if (info.duration > MAX_SAMPLE_DUR) fail(`Video mẫu dài ${Math.round(info.duration)} giây; chỉ phân tích video tối đa ${MAX_SAMPLE_DUR / 60} phút. Cắt bớt rồi thử lại.`);
+  const sp = body?.split && typeof body.split === "object" ? body.split : {};
+  const split = { mode: ["marks", "even"].includes(sp.mode) ? sp.mode : "auto", marks: str(sp.marks, 500), every: clamp(num(sp.every, FALLBACK_EVERY), 2, 60) };
+  if (split.mode === "marks" && !parseMarks(split.marks, info.duration).length) fail(`Chưa có mốc cắt hợp lệ. Ghi các mốc giây trong khoảng 0–${Math.round(info.duration)}, cách nhau bằng dấu phẩy (vd 5, 12.5, 1:05).`);
   const ai = require("../controllers/ai.ctrl");
   if (!ai.aiSummary().ready) fail("Chưa có API key AI. Vào Trợ lý AI → API key & cài đặt để nhập key.");
 
@@ -340,6 +385,8 @@ async function start(body, { onDone } = {}) {
     percent: 2,
     file,
     hint: str(body?.hint, 1000),
+    split,
+    how: "",
     scenes: 0,
     frames: 0,
     provider: "",
@@ -366,7 +413,8 @@ async function run(me, info, wantName, ai, onDone) {
   try {
     const file = video.filePath("goc", me.file);
     set("canh", 5);
-    const scenes = await scenesOf(file, info.duration, { signal, onPercent: (p) => set("canh", 5 + p * 35) });
+    const { scenes, how } = await resolveScenes(file, info.duration, me.split, { signal, onPercent: (p) => set("canh", 5 + p * 35) });
+    me.how = how;
     const frames = pickFrames(scenes);
     set("anh", 40, { scenes: scenes.length, frames: frames.length });
     const files = await grabFrames(file, frames, dir, { signal, onPercent: (p) => set("anh", 40 + p * 15) });
@@ -381,7 +429,7 @@ async function run(me, info, wantName, ai, onDone) {
     let r;
     try {
       r = await ai.runAi({
-        history: [{ role: "user", content: buildPrompt({ file: me.file, info, scenes, frames, hint: me.hint }), images }],
+        history: [{ role: "user", content: buildPrompt({ file: me.file, info, scenes, frames, hint: me.hint, how }), images }],
         system: SYSTEM,
         tools: [TOOL],
         exec: async (name, input) => {
@@ -442,6 +490,8 @@ module.exports = {
   SHOTS,
   // cho test
   _detectCuts: detectCuts,
+  _parseMarks: parseMarks,
+  _resolveScenes: resolveScenes,
   _buildScenes: buildScenes,
   _pickFrames: pickFrames,
   _buildPrompt: buildPrompt,

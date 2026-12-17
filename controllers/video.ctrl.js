@@ -53,7 +53,13 @@ const upload = multer({
   },
 }).array("files", 20);
 
-exports.upload = (req, res) => {
+exports.upload = async (req, res) => {
+  // Kiểm tra chỗ trống trước khi nhận file (dung lượng tải lên + 500 MB dự phòng) để không đầy ổ giữa chừng
+  try {
+    await video.needSpace(Number(req.headers["content-length"] || 0) + 500 * 1024 ** 2, "tải lên");
+  } catch (e) {
+    return sendErr(res, e);
+  }
   upload(req, res, async (err) => {
     if (err) return sendErr(res, err instanceof multer.MulterError ? new video.VideoError(`Tải lên lỗi: ${err.message}`) : err);
     const kind = req.query.kind === "nhac" ? "nhac" : "goc";
@@ -128,5 +134,8 @@ exports.remove = wrap(async (req, res) => {
 exports.render = wrap(async (req, res) => {
   res.json({ ok: true, job: await video.render(req.body || {}) });
 });
-exports.job = (req, res) => res.json({ ok: true, job: video.status() });
-exports.cancel = (req, res) => res.json({ ok: true, cancelled: video.cancel(), job: video.status() });
+exports.job = (req, res) => res.json({ ok: true, job: video.status(req.query.id ? String(req.query.id) : undefined) });
+exports.cancel = (req, res) => {
+  const id = req.body?.id ? String(req.body.id) : undefined;
+  res.json({ ok: true, cancelled: video.cancel(id), job: video.status(id) });
+};

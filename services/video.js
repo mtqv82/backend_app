@@ -14,10 +14,12 @@ const KINDS = { goc: "video gốc", nhac: "nhạc", xuat: "video đã xuất" };
 const VIDEO_EXT = /\.(mp4|mov|m4v|mkv|webm|avi|3gp|mts|m2ts|ts|wmv|flv)$/i;
 const AUDIO_EXT = /\.(mp3|m4a|aac|wav|ogg|opus|flac|wma)$/i;
 const PLAYABLE = new Set(["h264", "vp8", "vp9", "av1"]); // trình duyệt phát thẳng được
-const FONT = process.env.QV_VIDEO_FONT || "C:\\Windows\\Fonts\\arialbd.ttf";
+const DEFAULT_FONT = "C:\\Windows\\Fonts\\arialbd.ttf";
 const LOGO = path.join(ROOT, "src", "assets", "logo.png");
 const MAX_CLIPS = 60; // video làm theo mẫu cắt nhanh có thể vài chục cảnh
 const MAX_TEXTS = 60;
+const ENCODERS = ["cpu", "nvenc", "qsv", "amf"];
+const MAX_QUEUE = 10; // tối đa 10 việc xuất đang chờ
 const ASPECTS = { "16:9": [16, 9], "9:16": [9, 16], "1:1": [1, 1], "4:5": [4, 5] };
 // Chuyển cảnh giữa các đoạn (FFmpeg xfade, 2 đoạn chồng lên nhau d giây). mix = đổi kiểu lần lượt
 const TRANS = { fade: "fade", black: "fadeblack", white: "fadewhite", slide: "slideleft", up: "slideup", zoom: "zoomin" };
@@ -155,7 +157,106 @@ const self = {
   // ---------- Thư mục ----------
   conf() {
     const v = db.getConfig().video || {};
-    return { dir: typeof v.dir === "string" ? v.dir : "" };
+    return {
+      dir: typeof v.dir === "string" ? v.dir : "",
+      font: typeof v.font === "string" ? v.font.trim() : "", // lan-config.json "video": { "font": "C:\\Windows\\Fonts\\tahomabd.ttf" }
+      encoder: ENCODERS.includes(v.encoder) || v.encoder === "auto" ? v.encoder : "auto", // lan-config.json "video": { "encoder": "auto" | "cpu" | "nvenc" | "qsv" | "amf" }
+      keepDays: Math.max(0, Math.floor(num(v.keepDays, 0))), // tự xóa video đã xuất sau N ngày (0 = giữ mãi)
+    };
+  },
+  /** Font chữ trên video: lan-config.json (video.font) > biến QV_VIDEO_FONT > Arial Bold của Windows */
+  fontPath: () => self.conf().font || process.env.QV_VIDEO_FONT || DEFAULT_FONT,
+
+  // ---------- Bộ mã hóa (CPU hoặc card đồ họa) ----------
+  /** Tham số mã hóa hình H.264 cho từng loại: chất lượng gần bằng CPU (crf 21), nhanh hơn nhiều lần khi dùng card đồ họa */
+  videoArgs(enc, preview) {
+    if (preview || enc === "cpu" || !ENCODERS.includes(enc)) {
+      return ["-c:v", "libx264", "-preset", preview ? "ultrafast" : "veryfast", "-crf", preview ? "28" : "21", "-profile:v", "high"];
+    }
+    if (enc === "nvenc") return ["-c:v", "h264_nvenc", "-preset", "p5", "-rc", "vbr", "-cq", "22", "-b:v", "0", "-profile:v", "high"];
+    if (enc === "qsv") return ["-c:v", "h264_qsv", "-preset", "veryfast", "-global_quality", "22", "-profile:v", "high"];
+    return ["-c:v", "h264_amf", "-quality", "balanced", "-rc", "cqp", "-qp_i", "21", "-qp_p", "23", "-profile:v", "high"]; // amf
+  },
+  /** Thử mã hóa 1 khung hình nhỏ để biết card đồ họa này dùng được loại nào */
+  async tryEncoder(enc) {
+    try {
+      await self.run(["-f", "lavfi", "-i", "color=c=black:s=320x240:d=0.3", "-pix_fmt", "yuv420p", ...self.videoArgs(enc, false).filter((x) => x !== "-profile:v" && x !== "high"), "-f", "null", "-"]);
+      return true;
+    } catch {
+      return false;
+    }
+  },
+  /** Chọn bộ mã hóa theo cấu hình: "auto" = card đồ họa nếu dùng được (nvenc > qsv > amf), không thì CPU. Kết quả dò được nhớ lại. */
+  async pickEncoder() {
+    const want = self.conf().encoder;
+    if (want === "cpu") return "cpu";
+    if (self.badEncoders.has(want)) return "cpu";
+    if (want !== "auto") return want;
+    if (!self.autoEncoder) {
+      self.autoEncoder = (async () => {
+        for (const e of ["nvenc", "qsv", "amf"]) if (await self.tryEncoder(e)) return e;
+        return "cpu";
+      })();
+    }
+    const e = await self.autoEncoder;
+    return self.badEncoders.has(e) ? "cpu" : e;
+  },
+  autoEncoder: null,
+  badEncoders: new Set(), // loại đã thử mà lỗi lúc xuất thật -> không dùng nữa tới khi khởi động lại
+
+  // ---------- Ổ đĩa + dọn rác ----------
+  /** Số byte còn trống ở ổ chứa thư mục video; null = không đọc được (thì không chặn) */
+  async freeBytes() {
+    try {
+      const d = self.dir();
+      fs.mkdirSync(d, { recursive: true });
+      const st = await fs.promises.statfs(d);
+      return Number(st.bavail) * Number(st.bsize);
+    } catch {
+      return null;
+    }
+  },
+  /** Báo lỗi dễ hiểu nếu ổ không đủ `need` byte trống */
+  async needSpace(need, what) {
+    const free = await self.freeBytes();
+    if (free !== null && free < need) {
+      fail(`Ổ đĩa lưu video không đủ chỗ ${what}: còn trống ${fmtBytes(free)}, cần khoảng ${fmtBytes(need)}. Xóa bớt video cũ hoặc đổi thư mục lưu sang ổ khác.`);
+    }
+  },
+  /**
+   * Dọn khi máy chủ khởi động (lúc này chưa có việc nào chạy): file dở *.part.* do máy tắt giữa chừng,
+   * thư mục tạm qv-video-*, và (nếu bật keepDays) video đã xuất quá N ngày. Trả về số mục đã dọn.
+   */
+  cleanup() {
+    let n = 0;
+    const rm = (p) => {
+      try {
+        fs.rmSync(p, { recursive: true, force: true });
+        n++;
+      } catch {}
+    };
+    const PART = /\.part\.[a-z0-9]+$/i;
+    try {
+      for (const kind of ["xuat", "goc", "nhac", ".cache", ".cache/khung"]) {
+        const d = path.join(self.dir(), kind);
+        if (fs.existsSync(d)) for (const f of fs.readdirSync(d)) if (PART.test(f)) rm(path.join(d, f));
+      }
+      for (const f of fs.readdirSync(os.tmpdir())) if (/^qv-video-[A-Za-z0-9]{6}$/.test(f)) rm(path.join(os.tmpdir(), f));
+      const days = self.conf().keepDays;
+      if (days > 0) {
+        const old = Date.now() - days * 86400000;
+        for (const f of fs.readdirSync(self.sub("xuat"))) {
+          if (VIDEO_EXT.test(f) && fs.statSync(path.join(self.sub("xuat"), f)).mtimeMs < old) {
+            self.remove("xuat", f);
+            n++;
+          }
+        }
+      }
+    } catch (e) {
+      console.error(`[Video] Dọn file tạm lỗi: ${e.message}`);
+    }
+    if (n) console.log(`[Video] Đã dọn ${n} file/thư mục tạm hoặc video đã xuất quá hạn.`);
+    return n;
   },
   dir: () => self.conf().dir || self.DEFAULT_DIR,
   sub(kind) {
@@ -369,6 +470,8 @@ const self = {
     }
     const trans = transPlan(clips.map((c) => c.dur), s.trans);
     const total = clips.reduce((t, c) => t + c.dur, 0) - trans.ds.reduce((t, d) => t + d, 0);
+    const speed = [0.5, 0.75, 1, 1.25, 1.5, 2].includes(Number(s.speed)) ? Number(s.speed) : 1;
+    const outTotal = total / speed; // giờ của chữ tính trên video xuất ra (đã đổi tốc độ), giống đồng hồ trong giao diện
 
     // preview: bản xem trước 1 cảnh (video làm theo mẫu): 480p, nén nhanh. Mọi cảnh cùng thông số -> nối thẳng được (không dựng lại)
     const preview = s.preview === true;
@@ -398,7 +501,7 @@ const self = {
         to: num(t.to) > 0 ? num(t.to) : 0,
         anim: ANIMS.includes(t.anim) ? t.anim : "",
       }))
-      .filter((t) => t.text && (!t.to || t.to > t.from) && t.from < total)
+      .filter((t) => t.text && (!t.to || t.to > t.from) && t.from < outTotal)
       .slice(0, MAX_TEXTS);
 
     let music = null;
@@ -424,7 +527,7 @@ const self = {
       music,
       musicVol: clamp(num(s.audio?.music_vol, 35), 0, 200) / 100,
       fade: !!s.fade,
-      speed: [0.5, 0.75, 1, 1.25, 1.5, 2].includes(Number(s.speed)) ? Number(s.speed) : 1,
+      speed,
       name: String(s.name || "").trim().slice(0, 80),
     };
   },
@@ -541,7 +644,7 @@ const self = {
     args.push(
       "-filter_complex", g.join(";"),
       "-map", "[vout]", "-map", "[aout]",
-      "-c:v", "libx264", "-preset", p.preview ? "ultrafast" : "veryfast", "-crf", p.preview ? "28" : "21", "-profile:v", "high", "-r", "30",
+      ...self.videoArgs(p.enc, p.preview), "-r", "30",
       "-c:a", "aac", "-b:a", p.preview ? "128k" : "160k", "-ar", "48000", "-ac", "2",
       "-movflags", "+faststart",
       "-t", total.toFixed(3),
@@ -556,12 +659,31 @@ const self = {
    * Dùng cho xuất video (render) và bản xem trước từng cảnh (video làm theo mẫu).
    */
   async encode(p, out, { signal, onPercent } = {}) {
+    // Card đồ họa: lỗi (driver, card bận...) thì tự xuất lại bằng CPU, người dùng không phải làm gì
+    const enc = p.preview ? "cpu" : await self.pickEncoder();
+    if (enc !== "cpu") {
+      try {
+        const total = await self.encodeWith({ ...p, enc }, out, { signal, onPercent });
+        p.usedEncoder = enc;
+        return total;
+      } catch (e) {
+        if (e.aborted) throw e;
+        self.badEncoders.add(enc);
+        fs.rmSync(out, { force: true });
+        console.warn(`[Video] Mã hóa bằng ${enc} lỗi, xuất lại bằng CPU: ${e.message}`);
+        onPercent?.(0);
+      }
+    }
+    p.usedEncoder = "cpu";
+    return self.encodeWith({ ...p, enc: "cpu" }, out, { signal, onPercent });
+  },
+  async encodeWith(p, out, { signal, onPercent } = {}) {
     const { args, total } = self.buildArgs(p, out);
-    if (p.texts.length && !fs.existsSync(FONT)) fail(`Không thấy font chữ ${FONT}`);
+    if (p.texts.length && !fs.existsSync(self.fontPath())) fail(`Không thấy font chữ ${self.fontPath()}`);
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "qv-video-"));
     try {
       if (p.texts.length) {
-        fs.copyFileSync(FONT, path.join(tmp, "font.ttf"));
+        fs.copyFileSync(self.fontPath(), path.join(tmp, "font.ttf"));
         p.texts.forEach((t) => fs.writeFileSync(path.join(tmp, t.file), t.content, "utf8"));
       }
       await self.run(args, {
@@ -579,26 +701,39 @@ const self = {
   },
 
   /**
-   * Bắt đầu xuất; trả về việc (theo dõi bằng status()).
+   * Xếp việc xuất vào hàng đợi (máy chỉ xuất 1 video 1 lúc, việc sau chờ tới lượt); trả về trạng thái việc đó (theo dõi bằng status(id)).
    * onDone(job): gọi khi xuất xong (vd dự án làm theo mẫu ghi lại tên file đã xuất).
    * onEnd(job): gọi sau cùng (xong / lỗi / hủy), lúc máy đã rảnh để xuất việc khác (xuất nhiều khung hình nối tiếp).
    */
-  async render(spec, { onDone, onEnd } = {}) {
-    if (self.job) fail("Đang xuất 1 video khác, chờ xong rồi thử lại.");
+  async render(spec, { onDone, onEnd, notify = true } = {}) {
+    if (self.queue.length >= MAX_QUEUE) fail(`Hàng đợi xuất đã đầy (${MAX_QUEUE} việc), chờ bớt rồi thử lại.`);
     const p = await self.normalize(spec);
-    if (p.texts.length && !fs.existsSync(FONT)) fail(`Không thấy font chữ ${FONT}`);
+    if (p.texts.length && !fs.existsSync(self.fontPath())) fail(`Không thấy font chữ ${self.fontPath()}`);
+    // Ước lượng: ~2 MB mỗi giây video (bitrate cao nhất) + 300 MB dự phòng
+    await self.needSpace(300 * 1024 ** 2 + (p.total / p.speed) * 2 * 1024 ** 2, "xuất video");
     const outName = self.newName("xuat", `${p.name || "video"}.mp4`, ".mp4");
-    const outDir = self.sub("xuat");
-    const part = path.join(outDir, outName.replace(/\.mp4$/, ".part.mp4"));
-    const total = p.total / p.speed;
+    for (const q of [self.job, ...self.queue]) if (q && q.name === outName) fail("Vừa xếp 2 việc cùng tên, thử lại sau vài giây.");
     const ac = new AbortController();
-    const job = { id: stamp() + Math.random().toString(36).slice(2, 6), name: outName, total, percent: 0, state: "running", started: Date.now(), ac };
+    const job = { id: stamp() + Math.random().toString(36).slice(2, 6), name: outName, total: p.total / p.speed, percent: 0, state: "queued", queued: Date.now(), ac, p, onDone, onEnd, notify };
+    self.queue.push(job);
+    self.pump();
+    return self.status(job.id);
+  },
+
+  /** Máy rảnh thì chạy việc đầu hàng đợi */
+  pump() {
+    if (self.job || !self.queue.length) return;
+    const job = self.queue.shift();
+    const { p, onDone, onEnd, notify } = job;
+    const outDir = self.sub("xuat");
+    const part = path.join(outDir, job.name.replace(/\.mp4$/, ".part.mp4"));
+    Object.assign(job, { state: "running", started: Date.now() });
     self.job = job;
     self
-      .encode(p, part, { signal: ac.signal, onPercent: (v) => (job.percent = v) })
+      .encode(p, part, { signal: job.ac.signal, onPercent: (v) => (job.percent = v) })
       .then(async () => {
-        fs.renameSync(part, path.join(outDir, outName));
-        Object.assign(job, { state: "done", percent: 100 });
+        fs.renameSync(part, path.join(outDir, job.name));
+        Object.assign(job, { state: "done", percent: 100, encoder: p.usedEncoder });
         if (onDone) await Promise.resolve(onDone(job)).catch((e) => console.error(`[Video] Xuất xong nhưng không ghi được kết quả: ${e.message}`));
       })
       .catch((e) => {
@@ -607,14 +742,74 @@ const self = {
         if (!e.aborted) console.error(`[Video] Xuất lỗi: ${e.message}\n${String(e.log || "").slice(-1500)}`);
       })
       .finally(() => {
-        job.ended = Date.now();
-        self.last = job;
+        self.finish(job);
         self.job = null;
-        if (onEnd) Promise.resolve().then(() => onEnd(job)).catch((e) => console.error(`[Video] Lỗi sau khi xuất: ${e.message}`));
+        if (notify && !p.preview) self.notifyJob(job);
+        // onEnd chạy sau khi đã nhả máy; việc kế tiếp (nếu có) chạy sau onEnd để việc nối tiếp của cùng lô (khung hình khác) vào hàng đợi trước
+        Promise.resolve()
+          .then(() => onEnd && onEnd(job))
+          .catch((e) => console.error(`[Video] Lỗi sau khi xuất: ${e.message}`))
+          .finally(() => self.pump());
       });
-    return self.status();
   },
-  cancel() {
+
+  /** Ghi nhận việc đã kết thúc (xong / lỗi / hủy): nhớ để xem lại theo mã, lưu ra đĩa */
+  finish(job) {
+    job.ended = Date.now();
+    delete job.p;
+    delete job.onDone;
+    delete job.onEnd;
+    self.last = job;
+    self.recent.set(job.id, job);
+    while (self.recent.size > 30) self.recent.delete(self.recent.keys().next().value);
+    self.saveLast(job);
+  },
+  queue: [], // việc đang chờ tới lượt
+  recent: new Map(), // việc đã kết thúc gần đây (mã -> việc), để máy nào xếp việc thì xem được kết quả của chính việc đó
+  /** Lưu việc xuất gần nhất ra đĩa: khởi động lại máy chủ vẫn còn kết quả để xem */
+  saveLast(job) {
+    try {
+      const { ac, ...rest } = job;
+      fs.writeFileSync(path.join(self.sub(".cache"), "last-job.json"), JSON.stringify(rest));
+    } catch {}
+  },
+  loadLast() {
+    try {
+      const j = JSON.parse(fs.readFileSync(path.join(self.sub(".cache"), "last-job.json"), "utf8"));
+      return j && j.state && j.state !== "running" ? j : null;
+    } catch {
+      return null;
+    }
+  },
+  /** Xuất xong / lỗi -> thông báo (chuông + Telegram). Hủy thì không báo. */
+  notifyJob(job) {
+    if (job.state === "cancelled") return;
+    const ok = job.state === "done";
+    const sec = Math.round(((job.ended || Date.now()) - job.started) / 1000);
+    require("./notify")
+      .notify({
+        level: ok ? "info" : "warning",
+        type: "video",
+        title: ok ? `Xuất video xong: ${job.name}` : `Xuất video lỗi: ${job.name}`,
+        body: ok ? `Mất ${Math.floor(sec / 60)} phút ${sec % 60} giây${job.encoder && job.encoder !== "cpu" ? ` (card đồ họa ${job.encoder})` : ""}.` : String(job.error || "").slice(0, 300),
+        telegram: true,
+      })
+      .catch(() => {});
+  },
+  /**
+   * Hủy việc xuất. id = việc cụ thể: đang chờ thì rút khỏi hàng đợi, đang chạy thì dừng; không id = dừng việc đang chạy.
+   */
+  cancel(id) {
+    const q = id ? self.queue.findIndex((j) => j.id === id) : -1;
+    if (q >= 0) {
+      const [job] = self.queue.splice(q, 1);
+      const { onEnd } = job;
+      Object.assign(job, { state: "cancelled", error: "Đã hủy." });
+      self.finish(job);
+      if (onEnd) Promise.resolve().then(() => onEnd(job)).catch(() => {});
+      return true;
+    }
+    if (id && (!self.job || self.job.id !== id)) return false; // việc đó đã xong / không có
     // Báo cả việc xuất nối tiếp (nhiều khung hình): bấm Hủy đúng lúc giữa 2 file thì không xuất file tiếp
     for (const f of self.onCancel) {
       try {
@@ -626,14 +821,26 @@ const self = {
     return true;
   },
   onCancel: new Set(),
-  status() {
-    const j = self.job || self.last;
-    if (!j) return { state: "idle" };
-    const { ac, ...rest } = j;
+  /** Trạng thái 1 việc (theo mã), hoặc không mã: việc đang chạy / việc vừa xong gần nhất. queued = số việc đang chờ. */
+  status(id) {
+    let j;
+    if (id) j = (self.job && self.job.id === id && self.job) || self.queue.find((x) => x.id === id) || self.recent.get(id);
+    else j = self.job || self.last || (self.last = self.loadLast());
+    if (!j) return { state: "idle", queued: self.queue.length };
+    const { ac, p, onDone, onEnd, notify, ...rest } = j;
+    const out = { ...rest, queued: self.queue.length };
+    if (j.state === "queued") {
+      out.ahead = (self.job ? 1 : 0) + self.queue.indexOf(j); // số việc phải chờ trước nó
+      return out;
+    }
     const sec = ((j.ended || Date.now()) - j.started) / 1000;
-    return { ...rest, elapsed: Math.round(sec), eta: j.state === "running" && j.percent > 3 ? Math.round((sec * (100 - j.percent)) / j.percent) : null };
+    return { ...out, elapsed: Math.round(sec), eta: j.state === "running" && j.percent > 3 ? Math.round((sec * (100 - j.percent)) / j.percent) : null };
   },
 };
+
+function fmtBytes(n) {
+  return n >= 1024 ** 3 ? `${(n / 1024 ** 3).toFixed(1)} GB` : `${Math.round(n / 1024 ** 2)} MB`;
+}
 
 /** Ngắt dòng theo từ, giữ các dòng người dùng tự xuống */
 function wrap(text, max) {

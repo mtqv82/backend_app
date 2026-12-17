@@ -482,6 +482,147 @@ const SPEC = {
     };
     r = await call("GET", "/analyze");
     check("GET /analyze: chưa có việc, AI sẵn sàng, tối đa 600 giây", r.status === 200 && r.data.job === null && r.data.ai.ready && r.data.max_dur === 600, r.data);
+    // Chia cảnh video mẫu: ghi mốc tay / chia đều / tự động mà không có chỗ cắt thì chia theo thời gian
+    {
+      const an = require(path.join(BACKEND, "services", "video-analyze.js"));
+      check("Mốc cắt: '5, 12.5, 1:05, 99, abc, 5' -> 5; 12.5; 65 (bỏ mốc ngoài video, chữ lạ, trùng)", JSON.stringify(an._parseMarks("5, 12.5, 1:05, 99, abc, 5", 70)) === "[5,12.5,65]", an._parseMarks("5, 12.5, 1:05, 99, abc, 5", 70));
+      let rs = await an._resolveScenes(path.join(video.sub("goc"), "clip-ngang.mp4"), 5, { mode: "marks", marks: "2" });
+      check("Tự ghi mốc 2 giây (clip 5 giây) -> 2 cảnh 0–2 và 2–5", rs.how === "marks" && rs.scenes.length === 2 && rs.scenes[1].start === 2 && rs.scenes[1].end === 5, rs);
+      rs = await an._resolveScenes(path.join(video.sub("goc"), "clip-ngang.mp4"), 5, { mode: "even", every: 2 });
+      check("Chia đều mỗi 2 giây (clip 5 giây) -> 3 cảnh, phủ hết video", rs.how === "even" && rs.scenes.length === 3 && rs.scenes[0].start === 0 && rs.scenes[2].end === 5, rs);
+      let bad = "";
+      fakeAi.mode = "ok";
+      r = await call("POST", "/analyze", { file: SAMPLE, split: { mode: "marks", marks: "abc" } });
+      bad = r.data?.error || "";
+      check("Tự ghi mốc nhưng không có mốc hợp lệ -> báo lỗi rõ", r.status >= 400 && /mốc cắt hợp lệ/.test(bad), r.data);
+    }
+    // ---- Duyệt video thô ----
+    {
+      const savedOut = fakeAi.out;
+      const [V1, V2] = fs.readdirSync(video.sub("goc")).filter((n) => /\.mp4$/.test(n)).sort();
+      r = await call("GET", "/review");
+      check("GET /review: chưa có việc, AI sẵn sàng, tối đa 8 video", r.status === 200 && r.data.job === null && r.data.ai.ready && r.data.max_clips === 8, r.data);
+      r = await call("POST", "/review", { files: [] });
+      check("Duyệt không chọn video -> báo lỗi", r.status === 400 && /ít nhất 1 video/.test(r.data.error), r.data);
+      r = await call("POST", "/review", { files: ["khong-co.mp4"] });
+      check("  ... video không có trong thư viện -> báo lỗi", r.status >= 400, r.data);
+      r = await call("POST", "/review", { files: Array.from({ length: 9 }, (_, i) => `v${i}.mp4`) });
+      check("  ... quá 8 video -> báo lỗi", r.status === 400 && /tối đa 8/.test(r.data.error), r.data);
+      fakeAi.out = {
+        overall: { summary: "Bộ video tạm ổn.", ready: false },
+        clips: [
+          {
+            file: `${V1}`,
+            verdict: "dùng được",
+            score: 8.4,
+            summary: "Rõ, đủ sáng.",
+            good_parts: [{ start: 1, end: 99, note: "Cận sản phẩm" }],
+            problems: [{ start: 2, end: 3, type: "kiểu-lạ", detail: "Hơi rung" }],
+            reshoot: "",
+          },
+          { file: `${V2}`, verdict: "không-rõ", score: 40, summary: "", good_parts: [], problems: [], reshoot: "" },
+        ],
+        missing_shots: [{ title: "Cận cổng kết nối", how: "Đặt máy sát cổng" }, { title: "", how: "x" }],
+        order: [{ file: `${V1}`, start: 0, end: 2, why: "Mở đầu" }, { file: "ma-ma.mp4", start: 0, end: 1, why: "Không có" }],
+      };
+      fakeAi.mode = "ok";
+      const n0 = fakeAi.calls.length;
+      r = await call("POST", "/review", { files: [`${V1}`, `${V2}`], context: "review chuột" });
+      check("Bắt đầu duyệt 2 video: chạy nền", r.status === 200 && r.data.job.state === "running" && r.data.job.files.length === 2, r.data);
+      let rj;
+      for (let i = 0; i < 300; i++) {
+        rj = (await call("GET", "/review")).data.job;
+        if (rj.state !== "running") break;
+        await sleep(100);
+      }
+      check("Duyệt xong", rj.state === "done" && rj.percent === 100 && rj.provider === "claude" && rj.cost > 0, rj);
+      const ca = fakeAi.calls[n0];
+      const pr = ca.history[0].content;
+      check(
+        "Gửi AI: ảnh JPEG của cả 2 video + số đo thật (độ sáng) + lời dặn, công cụ luu_danh_gia",
+        ca.history[0].images.length >= 6 && ca.history[0].images.every((x) => x.media_type === "image/jpeg") && pr.includes(V1) && /độ sáng trung bình \d+\/255/.test(pr) && /review chuột/.test(pr) && ca.tools[0].name === "luu_danh_gia" && ca.maxRounds === 1,
+        pr.slice(0, 800),
+      );
+      const rep = rj.report;
+      const [c1, c2] = rep.clips;
+      check("Báo cáo: đoạn đẹp kẹp trong video (99 -> hết clip), điểm làm tròn", c1.verdict === "dùng được" && c1.score === 8 && c1.good_parts[0].end === c1.duration, c1);
+      check("  ... loại lỗi lạ -> 'khác'; verdict lạ -> 'dùng một phần', điểm kẹp 1-10, thiếu lời quay lại thì có chữ mặc định", c1.problems[0].type === "khác" && c2.verdict === "dùng một phần" && c2.score === 10 && /chưa ghi/.test(c2.reshoot), c2);
+      check("  ... cảnh thiếu không tên bị bỏ; thứ tự có file lạ bị bỏ; số đo kèm theo", rep.missing_shots.length === 1 && rep.order.length === 1 && rep.order[0].file === `${V1}` && c1.metrics.brightness > 0, rep);
+      check("  ... kết quả lưu ra đĩa (mở lại app vẫn thấy)", fs.existsSync(path.join(video.sub(".cache"), "danh-gia.json")));
+      fakeAi.mode = "slow";
+      r = await call("POST", "/review", { files: [`${V1}`] });
+      const r409 = await call("POST", "/review", { files: [`${V1}`] });
+      check("Đang duyệt mà bấm tiếp -> báo bận (409)", r.status === 200 && r409.status === 409, r409.data);
+      r = await call("POST", "/review/cancel");
+      for (let i = 0; i < 100 && (await call("GET", "/review")).data.job.state === "running"; i++) await sleep(50);
+      check("Hủy duyệt -> trạng thái 'cancelled'", r.data.cancelled === true && (await call("GET", "/review")).data.job.state === "cancelled");
+      fakeAi.out = savedOut;
+      fakeAi.mode = "ok";
+    }
+    // ---- AI làm video (video thô + mẫu + yêu cầu -> bản dựng) ----
+    {
+      const [V1, V2] = fs.readdirSync(video.sub("goc")).filter((n) => /\.mp4$/.test(n)).sort();
+      const savedOut = fakeAi.out;
+      r = await call("GET", "/compose");
+      check("GET /compose: chưa có việc, AI sẵn sàng", r.status === 200 && r.data.job === null && r.data.ai.ready && r.data.max_clips === 12 && r.data.targets.includes(45), r.data);
+      r = await call("POST", "/compose", { prompt: "", files: [V1] });
+      check("Làm video không có yêu cầu -> báo lỗi", r.status === 400 && /Nhập yêu cầu/.test(r.data.error), r.data);
+      r = await call("POST", "/compose", { prompt: "làm video du lịch", files: [] });
+      check("  ... không chọn video thô -> báo lỗi", r.status === 400 && /ít nhất 1 video thô/.test(r.data.error), r.data);
+      fakeAi.out = {
+        name: "Du lịch thử",
+        aspect: "ngang-lạ",
+        clips: [
+          { file: V1, start: 0.5, end: 99, motion: "in", why: "Mở đầu đẹp" },
+          { file: "ma-ma.mp4", start: 0, end: 2 },
+          { file: V2, start: 0, end: 0.1 },
+          { file: V2, start: 0, end: 1.5, motion: "xoay" },
+        ],
+        texts: [{ text: "Sapa mùa mây", from: 0, to: 2, pos: "top", size: "xl", bg: "dark", anim: "up" }, { text: "", from: 1 }, { text: "Hẹn gặp lại", from: 1, to: 0, anim: "lạ" }],
+        trans: "fade",
+        trans_dur: 0.5,
+        fade: true,
+        music: "khong-co.mp3",
+        keep_audio: false,
+        speed: 3,
+        notes: "Thiếu cảnh toàn cảnh.",
+      };
+      fakeAi.mode = "ok";
+      const n0 = fakeAi.calls.length;
+      r = await call("POST", "/compose", { prompt: "làm video du lịch 45 giây, chữ tiêu đề lớn", files: [V1, V2], target: 45, aspect: "" });
+      check("Bắt đầu làm video: chạy nền", r.status === 200 && r.data.job.state === "running" && r.data.job.files.length === 2, r.data);
+      let cj;
+      for (let i = 0; i < 300; i++) {
+        cj = (await call("GET", "/compose")).data.job;
+        if (cj.state !== "running") break;
+        await sleep(100);
+      }
+      check("Làm video xong", cj.state === "done" && cj.percent === 100 && cj.cost > 0, cj);
+      const cp = fakeAi.calls[n0];
+      check(
+        "Gửi AI: ảnh JPEG + yêu cầu + độ dài mong muốn + số đo thật, công cụ dung_video, 1 lượt",
+        cp.history[0].images.length >= 6 && /làm video du lịch 45 giây/.test(cp.history[0].content) && /45 giây/.test(cp.history[0].content) && /độ sáng trung bình \d+\/255/.test(cp.history[0].content) && cp.tools[0].name === "dung_video" && cp.maxRounds === 1,
+        cp.history[0].content.slice(0, 600),
+      );
+      const sp = cj.result.spec;
+      check("Bản dựng: bỏ đoạn file lạ + đoạn quá ngắn; đoạn kẹp trong video; chuyển động lạ -> đứng yên", sp.clips.length === 2 && sp.clips[0].file === V1 && sp.clips[0].start === 0.5 && sp.clips[0].motion === "in" && sp.clips[1].motion === "", sp.clips);
+      check("  ... khung hình lạ -> chọn theo hướng quay; tốc độ lạ -> 1; nhạc không có -> bỏ; tắt tiếng gốc", ["16:9", "9:16"].includes(sp.aspect) && sp.speed === 1 && sp.audio.music === "" && sp.audio.keep === false, sp);
+      check("  ... chữ rỗng bị bỏ, hiệu ứng chữ lạ -> hiện ngay; chuyển cảnh fade 0,5", sp.texts.length === 2 && sp.texts[0].anim === "up" && sp.texts[1].anim === "" && sp.trans.type === "fade" && sp.trans.dur === 0.5, [sp.texts, sp.trans]);
+      check("  ... qua bộ kiểm tra của xuất video (có độ dài, ghi chú của AI)", cj.result.total > 0 && /Thiếu cảnh/.test(cj.result.notes), cj.result);
+      r = await call("POST", "/render", { ...sp, quality: 480 });
+      check("  ... đưa thẳng bản dựng vào xuất video được", r.status === 200 && ["running", "queued"].includes(r.data.job.state), r.data);
+      for (let i = 0; i < 300 && !["done", "error"].includes((await call("GET", `/job?id=${r.data.job.id}`)).data.job.state); i++) await sleep(100);
+      check("  ... xuất xong từ bản dựng AI", (await call("GET", `/job?id=${r.data.job.id}`)).data.job.state === "done");
+      fakeAi.mode = "slow";
+      r = await call("POST", "/compose", { prompt: "làm video", files: [V1] });
+      const c409 = await call("POST", "/compose", { prompt: "làm video", files: [V1] });
+      check("Đang làm mà bấm tiếp -> báo bận (409)", r.status === 200 && c409.status === 409, c409.data);
+      r = await call("POST", "/compose/cancel");
+      for (let i = 0; i < 100 && (await call("GET", "/compose")).data.job.state === "running"; i++) await sleep(50);
+      check("Hủy -> trạng thái 'cancelled'", r.data.cancelled === true && (await call("GET", "/compose")).data.job.state === "cancelled");
+      fakeAi.out = savedOut;
+      fakeAi.mode = "ok";
+    }
     r = await call("POST", "/analyze", {});
     check("Phân tích chưa chọn video -> 400", r.status === 400 && /Chọn video mẫu/.test(r.data.error), r.data);
     r = await call("POST", "/analyze", { file: "khong-co.mp4" });
@@ -835,6 +976,68 @@ const SPEC = {
       fx.slice(0, 3000),
     );
 
+
+    // Chữ tính theo giờ video xuất ra: tốc độ 2x, clip 4 giây -> video 2 giây. Chữ ở giây 1,5 còn hiện, chữ ở giây 3 thì bỏ
+    const ns2 = await video.normalize({ clips: [{ file: "clip-doc.mp4", start: 0, end: 4 }], texts: [{ text: "Còn", from: 1.5 }, { text: "Bỏ", from: 3 }], speed: 2, quality: 480 });
+    check("Đổi tốc độ 2x: chữ tính theo giờ video xuất ra (giây 1,5 còn, giây 3 bỏ)", ns2.texts.map((x) => x.text).join() === "Còn" && near(ns2.total / ns2.speed, 2, 0.001), ns2.texts);
+    // Ổ đĩa + dọn rác + font + việc xuất gần nhất
+    check("Ổ đĩa: đọc được chỗ trống", (await video.freeBytes()) > 0);
+    let spaceErr = "";
+    await video.needSpace(Number.MAX_SAFE_INTEGER, "thử").catch((e) => (spaceErr = e.message));
+    check("  ... cần nhiều hơn chỗ trống -> báo lỗi dễ hiểu", /không đủ chỗ thử/.test(spaceErr) && /Xóa bớt/.test(spaceErr), spaceErr);
+    const xuatDir = video.sub("xuat");
+    fs.writeFileSync(path.join(xuatDir, "x.part.mp4"), "dở");
+    fs.writeFileSync(path.join(video.sub(".cache"), "y.part.mp4"), "dở");
+    const tmpJunk = fs.mkdtempSync(path.join(os.tmpdir(), "qv-video-"));
+    fs.writeFileSync(path.join(xuatDir, "cu.mp4"), "cũ");
+    fs.utimesSync(path.join(xuatDir, "cu.mp4"), new Date(Date.now() - 40 * 86400000), new Date(Date.now() - 40 * 86400000));
+    video.cleanup();
+    check("Dọn khi khởi động: xóa file .part + thư mục tạm, KHÔNG xóa video xuất cũ khi chưa bật keepDays", !fs.existsSync(path.join(xuatDir, "x.part.mp4")) && !fs.existsSync(path.join(video.sub(".cache"), "y.part.mp4")) && !fs.existsSync(tmpJunk) && fs.existsSync(path.join(xuatDir, "cu.mp4")));
+    fakeConfig.video.keepDays = 30;
+    video.cleanup();
+    check("  ... bật keepDays = 30: xóa video xuất quá 30 ngày", !fs.existsSync(path.join(xuatDir, "cu.mp4")));
+    delete fakeConfig.video.keepDays;
+    check("Font: mặc định Arial Bold, đổi được trong lan-config (video.font)", /arialbd\.ttf$/i.test(video.fontPath()) && ((fakeConfig.video.font = "D:\\f.ttf"), video.fontPath() === "D:\\f.ttf") && (delete fakeConfig.video.font, true));
+    video.saveLast({ id: "t", name: "a.mp4", state: "done", percent: 100, started: 1, ended: 5000, ac: {} });
+    video.last = null;
+    video.job = null;
+    check("Việc xuất gần nhất lưu ra đĩa: khởi động lại vẫn đọc được", video.status().name === "a.mp4" && video.status().state === "done", video.status());
+    video.last = null;
+    // ---- Hàng đợi xuất + bộ mã hóa ----
+    {
+      const qs = { clips: [{ file: "clip-doc.mp4", start: 0, end: 1 }], quality: 480, name: "hang-doi" };
+      let busy = "";
+      const j1 = await video.render({ ...qs, name: "hd1" });
+      const j2 = await video.render({ ...qs, name: "hd2" });
+      const j3 = await video.render({ ...qs, name: "hd3" });
+      check("Hàng đợi: việc 1 chạy ngay, việc 2 + 3 xếp hàng chờ (không báo 'đang bận')", j1.state === "running" && j2.state === "queued" && j2.ahead === 1 && j3.state === "queued" && j3.ahead === 2, [j1.state, j2.state, j3.state]);
+      check("  ... trạng thái theo mã: mỗi việc xem được của chính nó", video.status(j3.id).id === j3.id && video.status().id === j1.id && video.status().queued === 2);
+      check("  ... hủy việc đang chờ: rút khỏi hàng, việc sau lên trước", video.cancel(j2.id) === true && video.status(j2.id).state === "cancelled" && video.status(j3.id).ahead === 1);
+      check("  ... hủy mã đã xong / không có -> không hủy nhầm việc đang chạy", video.cancel("khong-co") === false && video.job && video.job.id === j1.id);
+      for (let i = 0; i < 600 && video.status(j3.id).state !== "done"; i++) await sleep(100);
+      check("  ... việc 1 và 3 lần lượt xuất xong, việc 2 đã hủy", video.status(j1.id).state === "done" && video.status(j3.id).state === "done" && fs.existsSync(path.join(video.sub("xuat"), video.status(j3.id).name)), [video.status(j1.id).state, video.status(j3.id).state, video.status(j3.id).error]);
+      const full = [];
+      for (let i = 0; i < 12; i++) await video.render({ ...qs, name: `d${i}` }).then(() => full.push("ok"), (e) => full.push(e.message));
+      check("  ... hàng đợi đầy (10 chờ) -> báo rõ", /Hàng đợi xuất đã đầy/.test(full[full.length - 1]), full.slice(-2));
+      while (video.queue.length) video.cancel(video.queue[0].id);
+      video.cancel();
+      for (let i = 0; i < 100 && video.job; i++) await sleep(100);
+
+      check("Bộ mã hóa: cpu dùng libx264, nvenc dùng h264_nvenc", video.videoArgs("cpu", false).includes("libx264") && video.videoArgs("nvenc", false).includes("h264_nvenc") && video.videoArgs("nvenc", true).includes("libx264"));
+      fakeConfig.video.encoder = "amf"; // máy này không có card AMD -> mã hóa lỗi -> phải tự xuất lại bằng CPU
+      video.badEncoders.clear();
+      const jf = await video.render({ ...qs, name: "amf" });
+      for (let i = 0; i < 300 && video.status(jf.id).state === "running"; i++) await sleep(100);
+      const sf = video.status(jf.id);
+      check("Card đồ họa lỗi -> tự xuất lại bằng CPU, video vẫn ra", sf.state === "done" && (sf.encoder === "cpu" || sf.encoder === "amf") && fs.existsSync(path.join(video.sub("xuat"), sf.name)), sf);
+      fakeConfig.video.encoder = "cpu";
+      check("encoder=cpu: luôn dùng CPU", (await video.pickEncoder()) === "cpu");
+      delete fakeConfig.video.encoder;
+      video.badEncoders.clear();
+      const auto = await video.pickEncoder();
+      check("encoder=auto: dò ra 1 loại hợp lệ (" + auto + ")", ["cpu", "nvenc", "qsv", "amf"].includes(auto));
+      void busy;
+    }
     // Mẫu: hiệu ứng được chuẩn hóa
     let ns = tpl._normSpec({ settings: { aspect: "9:16", trans: { type: "xoay", dur: 5 }, more_aspects: ["4:5", "1:1", "16:9", "9:16", "3:2", "1:1"] }, slots: [{ title: "x" }] }).settings;
     check("Cài đặt: kiểu chuyển cảnh lạ -> cắt thẳng, 5 giây -> 1; khung xuất thêm bỏ khung chính / lạ / trùng", JSON.stringify(ns.trans) === '{"type":"none","dur":1}' && ns.more_aspects.join() === "16:9,1:1,4:5", ns);

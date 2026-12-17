@@ -143,8 +143,27 @@ app.whenReady().then(async () => {
     phase = "1-Thẻ";
     await goMenu("page-video");
     const tabs = await js(`[...document.querySelectorAll("#vd-tabs button")].map((b) => b.textContent.trim())`);
-    check("Trang Video có 3 thẻ: Dựng tay / Mẫu video / Làm theo mẫu", S(tabs) === S(["Dựng tay", "Mẫu video", "Làm theo mẫu"]), tabs);
+    check("Trang Video có 4 thẻ: Dựng tay / Mẫu video / AI làm video / Làm theo mẫu", S(tabs) === S(["Dựng tay", "Mẫu video", "AI làm video", "Làm theo mẫu"]), tabs);
     check("Mặc định thẻ Dựng tay: phần cắt ghép tay hiện, 2 thẻ mới ẩn", (await tabActive()) === "tay" && (await shown(".vd-page")) && !(await shown('.vda[data-pane="mau"]')) && !(await shown('.vda[data-pane="duan"]')));
+    await click('#vd-tabs [data-tab="ai"]');
+    await waitFor(`!document.getElementById("vst-pane").hidden`);
+    check(
+      "Thẻ AI làm video: 3 bước (video mẫu / video thô / yêu cầu); chưa chọn video thô + chưa ghi yêu cầu thì chưa bấm 'AI làm video' được",
+      (await shown("#vst-pane")) && (await count("#vst-pane .vst-card")) === 3 && (await shown("#vst-ana")) && (await shown("#vrv-upload")) && (await disabled("#vst-make")) && (await disabled("#vrv-start")) && (await waitFor(`/Chọn tối đa 12 video|Chọn tối đa 8 video/.test(document.getElementById("vrv-count").textContent)`)) && (await shown("#vst-prompt")),
+    );
+    await setVal("#vst-prompt", "làm video du lịch 30 giây");
+    check("  ... ghi yêu cầu nhưng chưa chọn video thô -> vẫn chưa bấm được", await disabled("#vst-make"));
+    // "Mở trong Dựng tay": bản dựng của AI -> nạp vào màn Dựng tay (đoạn, chữ, khung hình, chuyển cảnh, chuyển động giữ nguyên)
+    await js(`window.dispatchEvent(new CustomEvent("qv-video-open-editor", { detail: { spec: { name: "Video AI thử", aspect: "16:9", trans: { type: "fade", dur: 0.5 }, speed: 1, fade: true, clips: [{ file: "khong-co-1.mp4", start: 1, end: 3, motion: "in" }, { file: "khong-co-2.mp4", start: 0, end: 2 }], texts: [{ text: "Sapa mùa mây", from: 0, to: 2, pos: "top", size: "xl", bg: "dark" }], audio: { keep: false, music: "", music_vol: 30 } } } }))`);
+    check(
+      "Mở trong Dựng tay: chuyển sang thẻ Dựng tay, nạp 2 đoạn + chữ + khung 16:9; giữ chuyển cảnh + chuyển động AI chọn",
+      (await tabActive()) === "tay" &&
+        (await waitFor(`(() => { const p = JSON.parse(localStorage.getItem("qv_video_project") || "null"); return !!p && p.clips.length === 2 && p.aspect === "16:9" && p.trans.type === "fade" && p.clips[0].motion === "in" && p.texts[0].text === "Sapa mùa mây" && p.name === "Video AI thử" && p.audio.keep === false; })()`)),
+    );
+    await click("#vd-clear");
+    await confirmOpen();
+    await confirmClick(true);
+    await click('#vd-tabs [data-tab="tay"]');
     check("Máy chủ có FFmpeg: không báo thiếu", await waitFor(`document.getElementById("vd-tabs-hint").textContent.trim() === ""`, 4000));
 
     // ================= 2. Mẫu video =================

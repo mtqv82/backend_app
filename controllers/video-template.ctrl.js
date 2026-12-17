@@ -72,6 +72,18 @@ exports.analyzeStart = handle(async (req) => {
 });
 exports.analyzeCancel = handle(async () => ({ cancelled: analyze().cancel(), job: analyze().status() }));
 
+// ---- Duyệt video thô: AI xem video quay thô, báo lỗi + hướng dẫn quay lại (services/video-review.js) ----
+const review = () => require("../services/video-review");
+exports.reviewStatus = handle(async () => ({ job: review().status(), ai: aiInfo(), max_clips: review().MAX_CLIPS, max_dur: review().MAX_CLIP_DUR }));
+exports.reviewStart = handle(async (req) => ({ job: await review().start(req.body) }));
+exports.reviewCancel = handle(async () => ({ cancelled: review().cancel(), job: review().status() }));
+
+// ---- AI làm video: video thô + (mẫu) + yêu cầu viết tự do -> bản dựng cho màn Dựng tay (services/video-compose.js) ----
+const compose = () => require("../services/video-compose");
+exports.composeStatus = handle(async () => ({ job: compose().status(), ai: aiInfo(), max_clips: compose().MAX_CLIPS_IN, max_prompt: compose().MAX_PROMPT, targets: compose().TARGETS }));
+exports.composeStart = handle(async (req) => ({ job: await compose().start(req.body) }));
+exports.composeCancel = handle(async () => ({ cancelled: compose().cancel(), job: compose().status() }));
+
 // ---- AI làm giúp dự án: lấy chữ từ sản phẩm, AI xếp clip vào cảnh (services/video-assist.js) ----
 const assist = () => require("../services/video-assist");
 exports.searchProducts = handle(async (req) => ({ products: await assist().searchProducts(req.query.q) }));
