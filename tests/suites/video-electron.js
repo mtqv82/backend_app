@@ -143,7 +143,7 @@ app.whenReady().then(async () => {
     phase = "1-Thẻ";
     await goMenu("page-video");
     const tabs = await js(`[...document.querySelectorAll("#vd-tabs button")].map((b) => b.textContent.trim())`);
-    check("Trang Video có 4 thẻ: Dựng tay / Mẫu video / AI làm video / Làm theo mẫu", S(tabs) === S(["Dựng tay", "Mẫu video", "AI làm video", "Làm theo mẫu"]), tabs);
+    check("Trang Video có 5 thẻ: Dựng tay / Mẫu video / AI làm video / Phụ đề / Làm theo mẫu", S(tabs) === S(["Dựng tay", "Mẫu video", "AI làm video", "Phụ đề", "Làm theo mẫu"]), tabs);
     check("Mặc định thẻ Dựng tay: phần cắt ghép tay hiện, 2 thẻ mới ẩn", (await tabActive()) === "tay" && (await shown(".vd-page")) && !(await shown('.vda[data-pane="mau"]')) && !(await shown('.vda[data-pane="duan"]')));
     await click('#vd-tabs [data-tab="ai"]');
     await waitFor(`!document.getElementById("vst-pane").hidden`);
@@ -165,6 +165,39 @@ app.whenReady().then(async () => {
     await confirmClick(true);
     await click('#vd-tabs [data-tab="tay"]');
     check("Máy chủ có FFmpeg: không báo thiếu", await waitFor(`document.getElementById("vd-tabs-hint").textContent.trim() === ""`, 4000));
+
+    // ================= 1b. Phụ đề (dự án có sẵn do video-ui-run tạo) =================
+    phase = "1b-Phụ đề";
+    await click('#vd-tabs [data-tab="phude"]');
+    check("Thẻ Phụ đề: màn bắt đầu 3 cột (cài đặt / danh sách video / xem trước), video có dự án hiện 'Chờ xem lại chữ'", (await waitFor(`document.querySelectorAll(".vsb-chip.review").length === 1`)) && (await shown("#vsb-start")) && !(await shown("#vsb-edit")) && (await shown("#vsb-go")) && (await shown(".vsb-set")) && (await shown("#vsb-prev-empty")), await text("#vsb-count"));
+    check("  ... chưa chọn video thì nút 'Bắt đầu xử lý' khóa; chọn tất cả thì mở", (await disabled("#vsb-go")) && (await js(`(() => { document.getElementById("vsb-all").click(); return !document.getElementById("vsb-go").disabled; })()`)));
+    await js(`document.getElementById("vsb-all").click()`);
+    await shot("phu-de-start");
+    await click(".vsb-vrow:has(.vsb-chip.review)");
+    check("Bấm 1 video: xem trước + nút 'Chỉnh sửa video' mở được", await waitFor(`!!document.getElementById("vsb-prev").getAttribute("src") && !document.getElementById("vsb-open").disabled`));
+    await click("#vsb-open");
+    check("Mở dự án: màn sửa hiện, 3 câu phụ đề, tổng kết cắt", (await waitFor(`!document.getElementById("vsb-edit").hidden && document.querySelectorAll("#vsb-list .vsb-row").length === 3`)) && /cắt/.test(await text("#vsb-summary")), await text("#vsb-summary"));
+    await js(`(() => { const v = document.getElementById("vsb-video"); v.currentTime = 0.5; return true; })()`);
+    check("Xem trước: phụ đề hiện đúng câu tại 0,5 giây, Font 2 cho từ *nhấn*", await waitFor(`document.getElementById("vsb-cap").textContent.includes("Xin chào") && document.querySelectorAll("#vsb-cap span").length === 2`), await js(`document.getElementById("vsb-cap").innerHTML`));
+    await js(`(() => { const t = document.querySelector("#vsb-list .vsb-row textarea"); t.value = "Chào cả nhà"; t.dispatchEvent(new Event("input", { bubbles: true })); return true; })()`);
+    check("Sửa chữ: tự lưu về máy chủ", await waitFor(`/Đã lưu/.test(document.getElementById("vsb-saved").textContent)`), await text("#vsb-saved"));
+    const pj = await T("/api/video/subs/uitest1");
+    check("  ... máy chủ có chữ mới", pj.ok && pj.project.sentences[0].text === "Chào cả nhà", pj);
+    await js(`document.querySelectorAll("#vsb-list .vsb-row")[1].querySelector('[data-a="pick"]').click()`);
+    check("Chọn câu 2: hộp 'Đã chọn 1 câu'", await waitFor(`/Đã chọn 1 câu/.test(document.querySelector("[data-selbox]").textContent)`), await text("[data-selbox]"));
+    await js(`document.querySelector('[data-selbox] [data-b="cut"]').click()`);
+    check("Cắt bỏ đoạn nói: câu 2 đánh dấu cắt, đoạn giữ lại ngắn đi", (await waitFor(`document.querySelectorAll("#vsb-list .vsb-row.cut").length === 1`)) && (await waitFor(`document.querySelectorAll("#vsb-tl-keep i").length >= 1`)));
+    await js(`(() => { const p = document.getElementById("vsb-pos"); p.value = "top"; p.dispatchEvent(new Event("change", { bubbles: true })); return true; })()`);
+    await click("#vsb-undo");
+    check("Hoàn tác: bỏ lần đổi vị trí gần nhất (về dưới)", await waitFor(`document.getElementById("vsb-pos").value === "bottom"`) || (await js(`document.getElementById("vsb-pos").value`)) !== "top", await js(`document.getElementById("vsb-pos").value`));
+    await click("#vsb-redo");
+    await waitFor(`document.getElementById("vsb-pos").value === "top"`);
+    await sleep(900);
+    const pj2 = await T("/api/video/subs/uitest1");
+    check("Kiểu chữ + cắt lưu đủ: vị trí trên, câu 2 cắt", pj2.project.style.pos === "top" && pj2.project.sentences[1].cut === true, pj2.project && pj2.project.style);
+    await shot("phu-de");
+    await click("#vsb-back");
+    check("Quay lại danh sách dự án", await waitFor(`!document.getElementById("vsb-start").hidden && document.getElementById("vsb-edit").hidden`));
 
     // ================= 2. Mẫu video =================
     phase = "2-Mẫu";

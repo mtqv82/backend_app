@@ -18,6 +18,8 @@ const DEFAULT_FONT = "C:\\Windows\\Fonts\\arialbd.ttf";
 const LOGO = path.join(ROOT, "src", "assets", "logo.png");
 const MAX_CLIPS = 60; // video làm theo mẫu cắt nhanh có thể vài chục cảnh
 const MAX_TEXTS = 60;
+const MAX_RANGES = 2000; // đoạn cắt từ 1 video (màn Phụ đề)
+const MAX_SUB_LINES = 3000; // dòng phụ đề
 const ENCODERS = ["cpu", "nvenc", "qsv", "amf"];
 const MAX_QUEUE = 10; // tối đa 10 việc xuất đang chờ
 const ASPECTS = { "16:9": [16, 9], "9:16": [9, 16], "1:1": [1, 1], "4:5": [4, 5] };
@@ -76,6 +78,20 @@ function motionFilter(motion, dur) {
   const [g, h] = c(x0, `${y0}+${hh}`);
   const [i, j] = c(`${x0}+${ww}`, `${y0}+${hh}`);
   return `perspective=x0=${a}:y0=${b}:x1=${e}:y1=${f}:x2=${g}:y2=${h}:x3=${i}:y3=${j}:interpolation=cubic:eval=frame,format=yuv420p`;
+}
+
+/** Biểu thức chọn các đoạn [a, b) theo giây t; chia đôi thành cây cho hàng nghìn đoạn không bị lồng quá sâu */
+function keepExpr(list) {
+  if (list.length === 1) return `gte(t,${(list[0][0] - 0.001).toFixed(3)})*lt(t,${(list[0][1] - 0.001).toFixed(3)})`;
+  const mid = list.length >> 1;
+  return `(${keepExpr(list.slice(0, mid))}+${keepExpr(list.slice(mid))})`;
+}
+
+/** Có cắt nhiều đoạn: biểu thức rất dài (quá giới hạn dòng lệnh Windows) -> ghi đồ thị lọc ra file */
+function graphArgs(p, g) {
+  if (!p.clips.some((c) => c.ranges)) return ["-filter_complex", g.join(";")];
+  p.files.push({ name: "graph.txt", content: g.join(";\n") });
+  return ["-filter_complex_script", "graph.txt"];
 }
 
 /**
@@ -468,6 +484,20 @@ const self = {
       if (end - start < 0.2) fail(`Đoạn "${c.file}" quá ngắn (cần ít nhất 0,2 giây).`);
       clips.push({ file, name: c.file, start, end, dur: end - start, info, motion: MOTIONS.includes(c.motion) ? c.motion : "" });
     }
+    // Cắt nhiều đoạn từ 1 video (cắt khoảng lặng / bỏ câu nói ở màn Phụ đề): ranges = [{ start, end }] theo thứ tự, nối liền
+    if (Array.isArray(s.ranges) && s.ranges.length) {
+      if (clips.length !== 1) fail("Cắt nhiều đoạn chỉ dùng được với 1 video.");
+      const c0 = clips[0];
+      const rs = [];
+      for (const r of s.ranges.slice(0, MAX_RANGES).map((r) => ({ start: clamp(num(r?.start), 0, c0.info.duration || 0), end: clamp(num(r?.end), 0, c0.info.duration || 0) })).sort((a, b) => a.start - b.start)) {
+        if (r.end - r.start < 0.1) continue;
+        const prev = rs[rs.length - 1];
+        if (prev && r.start <= prev.end + 0.001) prev.end = Math.max(prev.end, r.end);
+        else rs.push(r);
+      }
+      if (!rs.length) fail("Không còn đoạn nào để xuất (đã cắt hết).");
+      Object.assign(c0, { ranges: rs, start: rs[0].start, end: rs[rs.length - 1].end, dur: rs.reduce((t, r) => t + (r.end - r.start), 0) });
+    }
     const trans = transPlan(clips.map((c) => c.dur), s.trans);
     const total = clips.reduce((t, c) => t + c.dur, 0) - trans.ds.reduce((t, d) => t + d, 0);
     const speed = [0.5, 0.75, 1, 1.25, 1.5, 2].includes(Number(s.speed)) ? Number(s.speed) : 1;
@@ -527,9 +557,34 @@ const self = {
       music,
       musicVol: clamp(num(s.audio?.music_vol, 35), 0, 200) / 100,
       fade: !!s.fade,
+      subs: self.normSubs(s.subs, outTotal),
       speed,
       name: String(s.name || "").trim().slice(0, 80),
     };
+  },
+
+  /**
+   * Phụ đề (màn Phụ đề): { lines: [{ start, end, text }] (giờ video xuất ra), style } -> đã kiểm tra + tìm file font của máy.
+   * Font không có trên máy chủ -> báo lỗi rõ (không âm thầm đổi font).
+   */
+  normSubs(subs, outTotal) {
+    if (!subs || !Array.isArray(subs.lines) || !subs.lines.length) return null;
+    const ass = require("./video-ass");
+    const fonts = require("./video-fonts");
+    const style = ass.normStyle(subs.style);
+    const lines = subs.lines
+      .slice(0, MAX_SUB_LINES)
+      .map((l) => ({ start: Math.max(0, num(l?.start)), end: num(l?.end), text: String(l?.text || "").replace(/\r/g, "").trim().slice(0, 300) }))
+      .filter((l) => l.text && l.end > l.start && l.start < outTotal)
+      .map((l) => ({ ...l, end: Math.min(l.end, outTotal) }));
+    if (!lines.length) return null;
+    const files = [];
+    for (const name of ass.fontsOf(style)) {
+      const f = fonts.filesOf(name, path.join(self.dir(), "fonts"));
+      if (!f.length) fail(`Máy chủ không có font "${name}". Chọn font khác ở mục Kiểu phụ đề, hoặc chép file font (.ttf) vào ${path.join(self.dir(), "fonts")}.`);
+      files.push(...f);
+    }
+    return { lines, style, fontFiles: [...new Set(files)] };
   },
 
   /** Dựng lệnh FFmpeg. Chữ ghi ra file t<i>.txt + font.ttf trong thư mục tạm (cwd) -> không phải thoát ký tự đường dẫn */
@@ -537,7 +592,14 @@ const self = {
     const args = ["-y"];
     const g = []; // các đoạn filter_complex
     const { W, H } = p;
-    p.clips.forEach((c) => args.push("-ss", c.start.toFixed(3), "-t", c.dur.toFixed(3), "-i", c.file));
+    p.files = []; // file phụ ghi vào thư mục tạm khi xuất (danh sách cắt đoạn, phụ đề)
+    p.clips.forEach((c, i) => {
+      if (c.ranges) {
+        // Nhiều đoạn của 1 video: đọc 1 lần từ đầu đoạn đầu tới cuối đoạn cuối, lọc select / aselect giữ đúng từng đoạn.
+        // (Không dùng concat demuxer inpoint/outpoint: nó chỉ cắt được ở khung khóa, video quay thật sẽ dư hình và lệch phụ đề.)
+        args.push("-ss", c.start.toFixed(3), "-t", (c.end - c.start).toFixed(3), "-i", c.file);
+      } else args.push("-ss", c.start.toFixed(3), "-t", c.dur.toFixed(3), "-i", c.file);
+    });
     let idx = p.clips.length;
     const logoIdx = p.logo ? idx++ : -1;
     if (p.logo) args.push("-i", LOGO);
@@ -546,14 +608,23 @@ const self = {
 
     const base = `setsar=1,fps=30,format=yuv420p`;
     p.clips.forEach((c, i) => {
-      if (p.fit === "pad") g.push(`[${i}:v]scale=${W}:${H}:force_original_aspect_ratio=decrease,pad=${W}:${H}:(ow-iw)/2:(oh-ih)/2:color=black,${base}[v${i}]`);
-      else if (p.fit === "crop") g.push(`[${i}:v]scale=${W}:${H}:force_original_aspect_ratio=increase,crop=${W}:${H},${base}[v${i}]`);
+      let vin = `${i}:v`; // hình vào của clip này
+      let ain = `${i}:a`;
+      let apre = "";
+      if (c.ranges) {
+        const expr = keepExpr(c.ranges.map((r) => [r.start - c.start, r.end - c.start]));
+        vin = `cv${i}`;
+        g.push(`[${i}:v]fps=30,select='${expr}',setpts=N/30/TB[${vin}]`);
+        apre = `aresample=48000:async=1:first_pts=0,asetnsamples=n=480:p=0,aselect='${expr}',asetpts=N/SR/TB,`;
+      }
+      if (p.fit === "pad") g.push(`[${vin}]scale=${W}:${H}:force_original_aspect_ratio=decrease,pad=${W}:${H}:(ow-iw)/2:(oh-ih)/2:color=black,${base}[v${i}]`);
+      else if (p.fit === "crop") g.push(`[${vin}]scale=${W}:${H}:force_original_aspect_ratio=increase,crop=${W}:${H},${base}[v${i}]`);
       else {
         // Nền mờ: chính video đó phóng to + làm mờ (làm ở cỡ nhỏ cho nhanh), video thật nằm giữa
         const w4 = even(W / 4);
         const h4 = even(H / 4);
         g.push(
-          `[${i}:v]split=2[bg${i}][fg${i}]`,
+          `[${vin}]split=2[bg${i}][fg${i}]`,
           `[bg${i}]scale=${w4}:${h4}:force_original_aspect_ratio=increase,crop=${w4}:${h4},boxblur=8:2,eq=brightness=-0.12,scale=${W}:${H}[bb${i}]`,
           `[fg${i}]scale=${W}:${H}:force_original_aspect_ratio=decrease[ff${i}]`,
           `[bb${i}][ff${i}]overlay=(W-w)/2:(H-h)/2,${base}[v${i}]`,
@@ -561,7 +632,7 @@ const self = {
       }
       if (c.motion) g.push(`[v${i}]${motionFilter(c.motion, c.dur)}[v${i}m]`);
       const d = c.dur.toFixed(3);
-      if (p.keep && c.info.audio) g.push(`[${i}:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,volume=${p.origVol},apad,atrim=0:${d}[a${i}]`);
+      if (p.keep && c.info.audio) g.push(`[${ain}]${apre}aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,volume=${p.origVol},apad,atrim=0:${d}[a${i}]`);
       else g.push(`anullsrc=r=48000:cl=stereo,atrim=0:${d},aformat=sample_fmts=fltp:channel_layouts=stereo[a${i}]`);
     });
     const vin = p.clips.map((c, i) => (c.motion ? `v${i}m` : `v${i}`));
@@ -616,6 +687,10 @@ const self = {
       v = `vt${i}`;
     });
 
+    if (p.subs) {
+      g.push(`[${v}]ass=sub.ass:fontsdir=fonts[vsub]`);
+      v = "vsub";
+    }
     if (p.logo) {
       const lh = even((short * p.logo.size) / 100);
       const m = Math.round(short * 0.035);
@@ -642,7 +717,7 @@ const self = {
     g.push(`[${v}]format=yuv420p[vout]`, `[${a}]atrim=0:${total.toFixed(3)}[aout]`);
 
     args.push(
-      "-filter_complex", g.join(";"),
+      ...graphArgs(p, g),
       "-map", "[vout]", "-map", "[aout]",
       ...self.videoArgs(p.enc, p.preview), "-r", "30",
       "-c:a", "aac", "-b:a", p.preview ? "128k" : "160k", "-ar", "48000", "-ac", "2",
@@ -685,6 +760,12 @@ const self = {
       if (p.texts.length) {
         fs.copyFileSync(self.fontPath(), path.join(tmp, "font.ttf"));
         p.texts.forEach((t) => fs.writeFileSync(path.join(tmp, t.file), t.content, "utf8"));
+      }
+      for (const f of p.files || []) fs.writeFileSync(path.join(tmp, f.name), f.content, "utf8");
+      if (p.subs) {
+        fs.writeFileSync(path.join(tmp, "sub.ass"), require("./video-ass").buildAss(p.subs.lines, p.subs.style, p.W, p.H), "utf8");
+        fs.mkdirSync(path.join(tmp, "fonts"));
+        for (const f of p.subs.fontFiles) fs.copyFileSync(f, path.join(tmp, "fonts", path.basename(f)));
       }
       await self.run(args, {
         cwd: tmp,

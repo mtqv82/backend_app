@@ -623,6 +623,117 @@ const SPEC = {
       fakeAi.out = savedOut;
       fakeAi.mode = "ok";
     }
+    // ---- Phụ đề + cắt khoảng lặng (Whisper giả, không gọi OpenAI thật) ----
+    {
+      const subsSvc = require(path.join(BACKEND, "services", "video-subs.js"));
+      const NOI = "zz-noi.mp4";
+      const mk = spawnSync(
+        video.ffmpegPath(),
+        ["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "color=c=blue:s=320x240:d=3.5:r=25", "-f", "lavfi", "-i", "aevalsrc=0.5*sin(2*PI*500*t)*(lt(t\\,1)+gt(t\\,2.5)):d=3.5:s=16000",
+          "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest", path.join(video.sub("goc"), NOI)],
+        { windowsHide: true, encoding: "utf8" },
+      );
+      check("Tạo video thử có đoạn im lặng giữa (1,0 – 2,5 giây)", mk.status === 0, mk.stderr);
+      let heardCall = null;
+      subsSvc.setTranscriber(async (audio, o) => {
+        heardCall = { audio, language: o.language, size: fs.statSync(audio).size };
+        const W = (word, start, end) => ({ word, start, end });
+        return { words: [W("Xin", 0.05, 0.25), W("chào", 0.25, 0.5), W("mọi", 0.5, 0.7), W("người", 0.7, 0.95), W("ừm", 0.96, 0.99), W("hôm", 2.55, 2.8), W("nay", 2.8, 3.0), W("trời", 3.0, 3.2), W("đẹp", 3.2, 3.45)] };
+      });
+      r = await call("GET", "/subs/status");
+      check("GET /subs/status: chưa có việc, mặc định cắt im lặng 0,4s + chừa 0,08 / 0,15 + khung 9:16", r.status === 200 && r.data.job === null && r.data.defaults.settings.silence.min === 0.4 && r.data.defaults.view.aspect === "9:16" && r.data.whisper === false, r.data);
+      r = await call("POST", "/subs/start", {});
+      check("Phụ đề chưa chọn video -> báo lỗi", r.status === 400 && /Chọn video/.test(r.data.error), r.data);
+      r = await call("POST", "/subs/start", { file: "clip-cam.mp4" });
+      check("  ... video không có tiếng -> báo lỗi", r.status === 400 && /không có tiếng/.test(r.data.error), r.data);
+      r = await call("POST", "/subs/start", { file: NOI, settings: { silence: { min: 0.4 }, language: "vi" }, view: { aspect: "16:9", fit: "pad", quality: 720 } });
+      check("Bắt đầu phân tích phụ đề: chạy nền", r.status === 200 && r.data.job.state === "running", r.data);
+      let sj;
+      for (let i = 0; i < 300; i++) {
+        sj = (await call("GET", "/subs/status")).data.job;
+        if (sj.state !== "running") break;
+        await sleep(100);
+      }
+      check("Phân tích xong: gửi Whisper file tiếng mp3 nhỏ + ngôn ngữ vi", sj.state === "done" && sj.project_id && heardCall && /\.mp3$/.test(heardCall.audio) && heardCall.size > 1000 && heardCall.language === "vi", [sj, heardCall]);
+      const PID = sj.project_id;
+      r = await call("GET", `/subs/${PID}`);
+      let P = r.data.project;
+      check("Dự án: 2 câu (nghỉ 1,6 giây tách câu), từ đệm 'ừm' bỏ khỏi chữ + nhớ để cắt", P.sentences.length === 2 && P.sentences[0].text === "Xin chào mọi người" && P.sentences[1].text === "hôm nay trời đẹp" && P.fillers.length === 1, P);
+      check("  ... tìm ra khoảng lặng ~1,0 – 2,5 giây", P.silences.some((s) => Math.abs(s.start - 1) < 0.15 && Math.abs(s.end - 2.5) < 0.15), P.silences);
+      check("  ... khung hình / cách lấp / chất lượng chọn lúc bắt đầu được lưu vào dự án", P.view.aspect === "16:9" && P.view.fit === "pad" && P.view.quality === 720, P.view);
+      const keep0 = r.data.keep;
+      check("  ... đoạn giữ lại: cắt im lặng (chừa 0,15 sau + 0,08 trước) và cắt luôn từ 'ừm'", keep0.length === 2 && keep0[0].end < 1.1 && keep0[1].start > 2.3 && keep0[1].start < 2.5, keep0);
+      r = await call("GET", "/subs");
+      check("Danh sách dự án phụ đề có dự án vừa tạo", r.data.projects.length === 1 && r.data.projects[0].id === PID && r.data.projects[0].sentences === 2, r.data);
+      r = await call("PUT", `/subs/${PID}`, {
+        sentences: P.sentences.map((s, i) => (i === 0 ? { ...s, text: "Xin chào *mọi người*" } : { ...s, cut: true })),
+        style: { pos: "top", f1: { font: "Arial", size: 9999, color: "đỏ" }, f2: { font: "Segoe Script", color: "#ff0000" } },
+        view: { aspect: "1:1", subs_on: true },
+        settings: { silence: { min: 0.3 } },
+      });
+      P = r.data.project;
+      check("Sửa dự án: chữ có *nhấn*, kiểu chữ kẹp / màu sai về mặc định, khung 1:1, im lặng từ 0,3", r.status === 200 && P.sentences[0].text === "Xin chào *mọi người*" && P.style.pos === "top" && P.style.f1.size === 140 && P.style.f1.color === "#ffffff" && P.style.f2.color === "#ff0000" && P.view.aspect === "1:1" && P.settings.silence.min === 0.3, P.style);
+      check("  ... câu 2 bị 'cắt bỏ đoạn nói' -> đoạn giữ lại chỉ còn phần đầu", r.data.keep.length === 1 && r.data.keep[0].end < 1.2, r.data.keep);
+      r = await call("PUT", `/subs/${PID}`, { sentences: P.sentences.map((s) => ({ ...s, cut: false })), style: {}, view: { aspect: "9:16" } });
+      P = r.data.project;
+      const spec = subsSvc.exportSpec(P);
+      check("Bản dựng xuất: đoạn giữ lại + phụ đề đổi sang giờ video xuất ra (câu 2 bắt đầu ngay sau câu 1 + chừa)", spec.ranges.length === 2 && spec.subs.lines.length === 2 && spec.subs.lines[1].start < spec.subs.lines[0].end + 0.8 && spec.subs.lines[1].start >= 0.9, spec.subs && spec.subs.lines);
+      r = await call("POST", `/subs/${PID}/export`);
+      check("Xuất video có phụ đề: bắt đầu", r.status === 200 && ["running", "queued"].includes(r.data.job.state), r.data);
+      const JID = r.data.job.id;
+      for (let i = 0; i < 600 && !["done", "error"].includes((await call("GET", `/job?id=${JID}`)).data.job.state); i++) await sleep(100);
+      const jj = (await call("GET", `/job?id=${JID}`)).data.job;
+      check("  ... xuất xong", jj.state === "done", jj);
+      const outP = await video.probe(path.join(video.sub("xuat"), jj.name));
+      const keepSum = spec.ranges.reduce((t, k) => t + (k.end - k.start), 0);
+      check("  ... video ra đúng độ dài các đoạn giữ lại (ngắn hơn bản gốc 3,5 giây) và dọc 9:16", Math.abs(outP.duration - keepSum) < 0.35 && outP.duration < 2.6 && outP.height > outP.width, [outP, keepSum]);
+      r = await call("POST", `/subs/${PID}/silence`, { noise: -50 });
+      check("Dò lại im lặng với ngưỡng khác (-50 dB)", r.status === 200 && r.data.project.settings.silence.noise === -50, r.data.project && r.data.project.settings);
+      // AI sửa chính tả + nhấn từ khóa
+      fakeAi.mode = "ok";
+      const savedOut2 = fakeAi.out;
+      fakeAi.out = { items: [{ id: P.sentences[0].id, text: "Xin chào *mọi người*" }, { id: P.sentences[1].id, text: "Hôm nay trời *đẹp*" }, { id: 999, text: "bỏ" }] };
+      const n1 = fakeAi.calls.length;
+      r = await call("POST", `/subs/${PID}/polish`, { emphasize: true });
+      check("AI sửa phụ đề + nhấn từ khóa: cập nhật đúng câu, bỏ id lạ, gửi AI đủ các câu, công cụ luu_phu_de", r.status === 200 && r.data.project.sentences[1].text === "Hôm nay trời *đẹp*" && r.data.changed === 1 && r.data.cost > 0 && fakeAi.calls[n1].tools[0].name === "luu_phu_de" && /hôm nay trời đẹp/.test(fakeAi.calls[n1].history[0].content), r.data);
+      r = await call("POST", `/subs/${PID}/polish`, { emphasize: false });
+      check("  ... không nhấn thì AI lỡ thêm dấu * cũng bị bỏ", r.status === 200 && !/\*/.test(r.data.project.sentences[1].text), r.data.project && r.data.project.sentences);
+      fakeAi.out = savedOut2;
+      r = await call("GET", "/subs/fonts");
+      check("Danh sách font: có Arial", r.status === 200 && r.data.fonts.some((f) => f.name === "Arial"), r.data.fonts && r.data.fonts.slice(0, 3));
+      r = await call("GET", "/subs/fontfile/..%2Fx.ttf");
+      check("Font tùy chọn: tên có ../ bị chặn", r.status >= 400, r.data);
+      r = await call("DELETE", `/subs/${PID}`);
+      check("Xóa dự án phụ đề", r.status === 200 && (await call("GET", "/subs")).data.projects.length === 0 && (await call("GET", `/subs/${PID}`)).status === 404);
+      // Cắt nhiều đoạn phải đúng từng khung dù video thưa khung khóa (video quay bằng điện thoại): độ sáng = giây gốc
+      {
+        const FF2 = video.ffmpegPath();
+        const lum = path.join(video.sub("goc"), "zz-lum.mp4");
+        spawnSync(FF2, ["-y", "-loglevel", "error", "-f", "lavfi", "-i", "color=c=black:s=320x240:r=25:d=10,format=gray,geq=lum='floor(T)*20+30'", "-c:v", "libx264", "-g", "250", "-sc_threshold", "0", "-pix_fmt", "yuv420p", lum], { windowsHide: true });
+        const lumaOf = (f) => [...String(spawnSync(FF2, ["-i", f, "-vf", "signalstats,metadata=print:key=lavfi.signalstats.YAVG", "-an", "-f", "null", "-"], { encoding: "utf8", windowsHide: true }).stderr).matchAll(/YAVG=([\d.]+)/g)].map((m) => Number(m[1]));
+        const src = lumaOf(lum);
+        const level = Array.from({ length: 10 }, (_, s) => src[s * 25 + 12]);
+        r = await call("POST", "/render", { name: "cat-doan", clips: [{ file: "zz-lum.mp4", start: 0, end: 10 }], ranges: [{ start: 1, end: 2 }, { start: 5, end: 6 }, { start: 7, end: 8 }], aspect: "source", quality: 480, fade: false, logo: { on: false } });
+        const id = r.data.job && r.data.job.id;
+        let cj;
+        for (let i = 0; i < 600; i++) {
+          cj = (await call("GET", `/job?id=${id}`)).data.job;
+          if (cj && ["done", "error"].includes(cj.state)) break;
+          await sleep(100);
+        }
+        const out = cj && cj.state === "done" ? lumaOf(path.join(video.sub("xuat"), cj.name)) : [];
+        const secs = out.map((y) => level.reduce((best, v, i) => (Math.abs(v - y) < Math.abs(level[best] - y) ? i : best), 0));
+        const count = (s) => secs.filter((x) => x === s).length;
+        check("Cắt nhiều đoạn (video thưa khung khóa): ra đúng giây 1, 5, 7, không dư không thiếu", out.length >= 86 && out.length <= 93 && [1, 5, 7].every((s) => count(s) >= 28 && count(s) <= 31) && count(1) + count(5) + count(7) === secs.length, { cj, frames: out.length, secs: [...new Set(secs)].map((s) => [s, count(s)]) });
+        fs.rmSync(lum, { force: true });
+        fs.rmSync(path.join(video.sub(".cache"), "goc__zz-lum.mp4.json"), { force: true });
+        if (cj && cj.name) fs.rmSync(path.join(video.sub("xuat"), cj.name), { force: true });
+      }
+      r = await call("GET", "/subs/khong..co");
+      check("Mã dự án lạ -> 404", r.status === 404, r.data);
+      fs.rmSync(path.join(video.sub("goc"), NOI), { force: true });
+      fs.rmSync(path.join(video.sub(".cache"), `goc__${NOI}.json`), { force: true });
+    }
     r = await call("POST", "/analyze", {});
     check("Phân tích chưa chọn video -> 400", r.status === 400 && /Chọn video mẫu/.test(r.data.error), r.data);
     r = await call("POST", "/analyze", { file: "khong-co.mp4" });

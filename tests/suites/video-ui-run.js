@@ -271,6 +271,29 @@ function installFakeAi() {
     console.log("--- Giao diện (Electron) ---", `http://127.0.0.1:${server.address().port}`);
 
     console.error = () => {}; // service in lỗi dựng ra console: bên giao diện tự kiểm tra
+  // Dự án phụ đề có sẵn cho thẻ "Phụ đề" (phân tích thật cần Whisper nên tạo thẳng file dự án)
+  {
+    const gocFiles = fs.readdirSync(path.join(VDIR, "goc")).filter((f) => !f.startsWith("."));
+    const pdir = path.join(VDIR, ".cache", "phu-de");
+    fs.mkdirSync(pdir, { recursive: true });
+    const base = { id: "uitest1", name: "Phụ đề thử", file: gocFiles[0], duration: 4, width: 720, height: 1280, created: new Date().toISOString(), updated: new Date().toISOString() };
+    fs.writeFileSync(
+      path.join(pdir, "uitest1.json"),
+      JSON.stringify({
+        ...base,
+        settings: { silence: { on: true, min: 0.4, before: 0.08, after: 0.15, noise: -32 }, cut_fillers: true, language: "vi" },
+        view: { aspect: "9:16", fit: "blur", quality: 720, subs_on: true },
+        style: { pos: "bottom", margin: 12, f1: { font: "Arial", size: 43, color: "#ffffff", bold: true, italic: false, upper: false, outline: 3, outlineColor: "#000000" }, f2: { font: "Arial", size: 50, color: "#ffd400", bold: true, italic: false, upper: false, outline: 3, outlineColor: "#000000" } },
+        silences: [{ start: 2.2, end: 3 }],
+        fillers: [],
+        sentences: [
+          { id: 1, start: 0, end: 1.2, text: "Xin chào *mọi người*", cut: false, hidden: false },
+          { id: 2, start: 1.3, end: 2.2, text: "hôm nay trời đẹp", cut: false, hidden: false },
+          { id: 3, start: 3, end: 3.9, text: "cảm ơn đã xem", cut: false, hidden: false },
+        ],
+      }),
+    );
+  }
     const electron = require(path.join(ROOT, "node_modules", "electron"));
     const uiCode = await new Promise((resolve) => {
       const child = spawn(electron, [path.join(__dirname, "video-electron.js")], {

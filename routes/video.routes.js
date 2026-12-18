@@ -2,6 +2,7 @@ const express = require("express");
 const router = express.Router();
 const ctrl = require("../controllers/video.ctrl");
 const tpl = require("../controllers/video-template.ctrl");
+const subs = require("../controllers/video-subs.ctrl");
 
 router.get("/status", ctrl.status);
 router.put("/config", ctrl.saveConfig);
@@ -42,6 +43,19 @@ router.post("/projects/:id/previews", tpl.queuePreviews);
 router.post("/projects/:id/draft", tpl.requestDraft);
 router.get("/projects/:id/draft", tpl.draftFile);
 router.post("/projects/:id/export", tpl.exportProject);
+// Phụ đề tự động + cắt khoảng lặng (talking head)
+router.get("/subs/status", subs.status);
+router.post("/subs/start", subs.start);
+router.post("/subs/cancel", subs.cancel);
+router.get("/subs/fonts", subs.fonts);
+router.get("/subs/fontfile/:name", subs.fontFile);
+router.get("/subs", subs.list);
+router.get("/subs/:id", subs.get);
+router.put("/subs/:id", subs.update);
+router.delete("/subs/:id", subs.remove);
+router.post("/subs/:id/silence", subs.silence);
+router.post("/subs/:id/polish", subs.polish);
+router.post("/subs/:id/export", subs.export);
 // Duyệt video thô (AI xem, báo lỗi, hướng dẫn quay lại)
 router.get("/review", tpl.reviewStatus);
 router.post("/review", tpl.reviewStart);

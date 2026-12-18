@@ -164,7 +164,7 @@ async function me(req, res) {
 /** Mount tại /api (sau route đăng nhập). */
 // Thẻ <video>/<img>/link tải không gửi được header -> riêng xem/tải file video nhận mã qua ?qv_auth=
 // (gồm bản xem trước từng cảnh + bản nháp của video làm theo mẫu)
-const MEDIA_GET = /^\/video\/(?:(?:file|preview|thumb|frame)\/|projects\/\d+\/(?:slots\/\d+\/preview|draft)$)/;
+const MEDIA_GET = /^\/video\/(?:(?:file|preview|thumb|frame|subs\/fontfile)\/|projects\/\d+\/(?:slots\/\d+\/preview|draft)$)/;
 
 async function requireApiAuth(req, res, next) {
   try {
