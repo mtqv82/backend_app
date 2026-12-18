@@ -248,6 +248,19 @@ const code6 = (day) => day.slice(2).replace(/-/g, "");
     r = await call("POST", "/debts/pay", { customer_id: tuan.id, amount: 99999999 });
     check("Thu nợ quá số nợ: lỗi, không ghi sổ", r.status === 400 && (await entriesOf("kind = 'DEBT'")).length === 1, r);
 
+    // ---------------- Đổi cách thanh toán (ghi nhầm) ----------------
+    r = await call("PUT", `/invoices/${inv1}/field`, { field: "payment_method", value: "Chuyển khoản NH (QR)" });
+    e = await entriesOf("kind = 'SALE' AND ref_id = ?", [inv1]);
+    let [[pm]] = await pool.query("SELECT payment_method FROM invoices WHERE id = ?", [inv1]);
+    check("Đổi HĐ tiền mặt sang chuyển khoản: HĐ đổi + phiếu thu trong sổ chuyển sang quỹ ngân hàng", r.status === 200 && pm.payment_method === "Chuyển khoản NH (QR)" && e.length === 1 && e[0].fund === "BANK", [r.data, pm, e]);
+    r = await call("PUT", `/invoices/${inv1}/field`, { field: "payment_method", value: "Tiền mặt" });
+    e = await entriesOf("kind = 'SALE' AND ref_id = ?", [inv1]);
+    check("  ... đổi lại tiền mặt: phiếu thu về quỹ tiền mặt", r.status === 200 && e.length === 1 && e[0].fund === "CASH", [r.data, e]);
+    r = await call("PUT", `/invoices/${inv4}/field`, { field: "payment_method", value: "Tiền mặt" });
+    check("  ... hóa đơn ghi nợ: không cho đổi", r.status === 500 && /ghi nợ/.test(r.data.error), r);
+    r = await call("PUT", `/invoices/${inv1}/field`, { field: "payment_method", value: "Bitcoin" });
+    check("  ... cách thanh toán lạ: từ chối", r.status === 500 && /không hợp lệ/.test(r.data.error), r);
+
     // ---------------- Trả hàng ----------------
     r = await call("POST", "/invoices/return", { invoiceId: inv1, itemsToReturn: [{ sku: "CPU-001", name: "Intel Core i5-12400F", qty: 1 }] });
     e = await entriesOf("kind = 'REFUND' AND ref_id = ?", [inv1]);

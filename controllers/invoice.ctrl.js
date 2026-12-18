@@ -417,6 +417,25 @@ exports.updateInvoiceField = async (req, res) => {
       return res.json({ success: true, message: "Đã đổi ngày hóa đơn" });
     }
 
+    // 2b. ĐỔI CÁCH THANH TOÁN (ghi nhầm tiền mặt / chuyển khoản): chỉ đổi qua lại 2 loại này, phiếu thu trong sổ quỹ đi theo
+    // (tiền mặt -> quỹ CASH, chuyển khoản -> quỹ BANK). Hóa đơn ghi nợ không đổi ở đây vì còn liên quan số nợ.
+    if (field === "payment_method") {
+      const want = String(value || "").trim();
+      const bank = /chuyển|qr/i.test(want);
+      if (!bank && want !== "Tiền mặt") throw new Error("Cách thanh toán không hợp lệ");
+      const [[cur]] = await connection.query("SELECT payment_method FROM invoices WHERE id = ? FOR UPDATE", [id]);
+      if (!cur) throw new Error("Không tìm thấy hóa đơn");
+      if (/nợ/i.test(cur.payment_method || "")) throw new Error("Hóa đơn ghi nợ không đổi cách thanh toán ở đây (tiền thu nợ ghi ở phần Công nợ)");
+      await connection.query("UPDATE invoices SET payment_method = ? WHERE id = ?", [bank ? "Chuyển khoản NH (QR)" : "Tiền mặt", id]);
+      await connection.query(
+        "UPDATE cash_entries SET fund = ? WHERE ref_type = 'invoice' AND ref_id = ? AND kind IN ('SALE', 'REFUND')",
+        [bank ? "BANK" : "CASH", id]
+      );
+      await connection.commit();
+      cashbook.notify(req);
+      return res.json({ success: true, message: "Đã đổi cách thanh toán" });
+    }
+
     // 2. NHÁNH 1: SỬA THÔNG TIN CHUNG CỦA HÓA ĐƠN
     if (allowedInvoiceFields.includes(field)) {
 
