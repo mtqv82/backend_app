@@ -365,6 +365,58 @@ exports.returnInvoiceItems = async (req, res) => {
     conn.release();
   }
 };
+/**
+ * Đổi cách thanh toán của 1 hóa đơn, số nợ và phiếu thu bán hàng trong sổ quỹ đi theo (gọi trong transaction).
+ * Tiền mặt <-> chuyển khoản: chỉ đổi quỹ. Đổi từ / sang ghi nợ: tính lại đã trả / còn nợ và số tiền phiếu thu;
+ * không cho khi hóa đơn đã có lần thu nợ hoặc trả hàng (tiền đã ghi ở chỗ khác, đổi sẽ lệch sổ).
+ */
+async function changePaymentMethod(conn, id, value, paidInput) {
+  const want = String(value || "").trim();
+  const toDebt = /nợ/i.test(want);
+  const bank = /chuyển|qr/i.test(want);
+  if (!toDebt && !bank && want !== "Tiền mặt") throw new Error("Cách thanh toán không hợp lệ");
+
+  const [[inv]] = await conn.query(
+    `SELECT i.payment_method, i.final_total, i.created_at, i.customer_name, c.customer_code
+     FROM invoices i LEFT JOIN customers c ON c.id = i.customer_id WHERE i.id = ? FOR UPDATE`,
+    [id],
+  );
+  if (!inv) throw new Error("Không tìm thấy hóa đơn");
+  const fromDebt = /nợ/i.test(inv.payment_method || "");
+  const method = toDebt ? "Nợ / Trả chậm" : bank ? "Chuyển khoản NH (QR)" : "Tiền mặt";
+  const fund = bank ? "BANK" : "CASH"; // trả trước của đơn ghi nợ tính là tiền mặt, giống lúc bán
+
+  if (!toDebt && !fromDebt) {
+    await conn.query("UPDATE invoices SET payment_method = ? WHERE id = ?", [method, id]);
+    await conn.query("UPDATE cash_entries SET fund = ? WHERE ref_type = 'invoice' AND ref_id = ? AND kind IN ('SALE', 'REFUND')", [fund, id]);
+    return "Đã đổi cách thanh toán";
+  }
+
+  const [[col]] = await conn.query("SELECT COALESCE(SUM(amount_paid), 0) s FROM debt_payments WHERE invoice_id = ?", [id]);
+  if (Number(col.s) > 0) throw new Error(`Hóa đơn này đã thu nợ ${Number(col.s).toLocaleString("vi-VN")} đ nên không đổi được nữa`);
+  const [[ret]] = await conn.query("SELECT COUNT(*) n FROM sales_returns WHERE invoice_id = ?", [id]);
+  if (Number(ret.n) > 0) throw new Error("Hóa đơn này đã có trả hàng nên không đổi qua lại với ghi nợ được");
+
+  const total = Math.round(Number(inv.final_total) || 0);
+  let paid = total;
+  if (toDebt) {
+    if (inv.customer_code === "KH-LE" || !inv.customer_code) throw new Error("Hóa đơn khách lẻ không chuyển ghi nợ được vì không theo dõi được ai nợ");
+    paid = Math.max(0, parseWholeNumber(paidInput) || 0);
+    if (paid >= total) throw new Error("Số trả trước phải nhỏ hơn tổng hóa đơn");
+  }
+  await conn.query("UPDATE invoices SET payment_method = ?, paid_amount = ?, debt_amount = ? WHERE id = ?", [method, paid, total - paid, id]);
+
+  const where = "ref_type = 'invoice' AND ref_id = ? AND kind = 'SALE'";
+  const [[sale]] = await conn.query(`SELECT COUNT(*) n FROM cash_entries WHERE ${where}`, [id]);
+  if (paid <= 0) await conn.query(`DELETE FROM cash_entries WHERE ${where}`, [id]);
+  else if (Number(sale.n) > 0) await conn.query(`UPDATE cash_entries SET amount = ?, fund = ? WHERE ${where}`, [paid, fund, id]);
+  else {
+    const added = await cashbook.record(conn, "SALE", { amount: paid, fund, partner: inv.customer_name, ref_type: "invoice", ref_id: Number(id), ref_code: `HĐ #${id}` });
+    if (added) await conn.query("UPDATE cash_entries SET created_at = ? WHERE id = ?", [inv.created_at, added.id]); // tiền thu ngày bán
+  }
+  return toDebt ? `Đã chuyển sang ghi nợ (còn nợ ${(total - paid).toLocaleString("vi-VN")} đ)` : "Đã đổi sang đã thanh toán đủ";
+}
+
 exports.updateInvoiceField = async (req, res) => {
   const connection = await db.getConnection();
 
@@ -417,23 +469,12 @@ exports.updateInvoiceField = async (req, res) => {
       return res.json({ success: true, message: "Đã đổi ngày hóa đơn" });
     }
 
-    // 2b. ĐỔI CÁCH THANH TOÁN (ghi nhầm tiền mặt / chuyển khoản): chỉ đổi qua lại 2 loại này, phiếu thu trong sổ quỹ đi theo
-    // (tiền mặt -> quỹ CASH, chuyển khoản -> quỹ BANK). Hóa đơn ghi nợ không đổi ở đây vì còn liên quan số nợ.
+    // 2b. ĐỔI CÁCH THANH TOÁN (ghi nhầm): tiền mặt / chuyển khoản / ghi nợ (kèm số trả trước "paid")
     if (field === "payment_method") {
-      const want = String(value || "").trim();
-      const bank = /chuyển|qr/i.test(want);
-      if (!bank && want !== "Tiền mặt") throw new Error("Cách thanh toán không hợp lệ");
-      const [[cur]] = await connection.query("SELECT payment_method FROM invoices WHERE id = ? FOR UPDATE", [id]);
-      if (!cur) throw new Error("Không tìm thấy hóa đơn");
-      if (/nợ/i.test(cur.payment_method || "")) throw new Error("Hóa đơn ghi nợ không đổi cách thanh toán ở đây (tiền thu nợ ghi ở phần Công nợ)");
-      await connection.query("UPDATE invoices SET payment_method = ? WHERE id = ?", [bank ? "Chuyển khoản NH (QR)" : "Tiền mặt", id]);
-      await connection.query(
-        "UPDATE cash_entries SET fund = ? WHERE ref_type = 'invoice' AND ref_id = ? AND kind IN ('SALE', 'REFUND')",
-        [bank ? "BANK" : "CASH", id]
-      );
+      const message = await changePaymentMethod(connection, id, value, req.body.paid);
       await connection.commit();
       cashbook.notify(req);
-      return res.json({ success: true, message: "Đã đổi cách thanh toán" });
+      return res.json({ success: true, message });
     }
 
     // 2. NHÁNH 1: SỬA THÔNG TIN CHUNG CỦA HÓA ĐƠN
