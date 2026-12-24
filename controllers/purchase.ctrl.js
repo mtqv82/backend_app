@@ -112,7 +112,11 @@ exports.getPurchaseById =async (req, res) => {
        WHERE i.po_id = ? ORDER BY i.id`,
       [po.id],
     );
-    res.json({ ...po, items });
+    const [edits] = await db.query(
+      "SELECT device_name, ip, changes, created_at FROM purchase_edits WHERE po_id = ? ORDER BY id DESC",
+      [po.id],
+    );
+    res.json({ ...po, items, edits });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -319,6 +323,223 @@ exports.cancelPurchase = async (req, res) => {
     await conn.commit();
     if (back) cashbook.notify(req);
     res.json({ success: true, message: `Đã hủy phiếu ${po.code} và trừ lại tồn kho.` });
+  } catch (err) {
+    await conn.rollback();
+    res.status(400).json({ error: err.message });
+  } finally {
+    conn.release();
+  }
+};
+
+// ================== SỬA PHIẾU (ghi lại máy nào sửa, IP, lúc nào, sửa gì) ==================
+// body: { partner, note, payment_method, paid_amount, items: [{ id, qty, cost_price, serials, name, remove }], edit_count }
+// Tồn kho, giá vốn, serial, thẻ kho và sổ quỹ đi theo. Muốn thêm món mới thì lập phiếu khác.
+const vnd = (n) => Number(n || 0).toLocaleString("vi-VN");
+
+exports.updatePurchase = async (req, res) => {
+  const conn = await db.getConnection();
+  try {
+    const body = req.body || {};
+    await conn.beginTransaction();
+    const [[po]] = await conn.query("SELECT * FROM purchase_orders WHERE id = ? FOR UPDATE", [req.params.id]);
+    if (!po) throw new Error("Không tìm thấy phiếu.");
+    if (po.status === "CANCELLED") throw new Error("Phiếu đã hủy, không sửa được.");
+    // Máy khác sửa sau khi mình mở phiếu -> không ghi đè
+    const [[{ n: editCount }]] = await conn.query("SELECT COUNT(*) n FROM purchase_edits WHERE po_id = ? FOR UPDATE", [po.id]);
+    if (body.edit_count !== undefined && Number(body.edit_count) !== Number(editCount)) {
+      throw new Error("Phiếu này vừa được máy khác sửa. Đóng phiếu, mở lại rồi sửa.");
+    }
+
+    const changes = [];
+    const diff = (label, before, after) => {
+      if (String(before ?? "") !== String(after ?? "")) changes.push(`${label}: ${before || "—"} → ${after || "—"}`);
+    };
+
+    // --- Đối tác, ghi chú ---
+    const partner = body.partner || {};
+    const pick = (v, old) => (v === undefined ? old : String(v ?? "").trim() || null);
+    const next = {
+      partner_name: pick(partner.name, po.partner_name),
+      partner_phone: pick(partner.phone, po.partner_phone),
+      partner_id_card: pick(partner.id_card, po.partner_id_card),
+      partner_address: pick(partner.address, po.partner_address),
+      payment_method: pick(body.payment_method, po.payment_method) || "Tiền mặt",
+      note: pick(body.note, po.note),
+    };
+    if (!next.partner_name) throw new Error("Tên người bán / nhà cung cấp không được để trống.");
+    diff(po.type === "BUYBACK" ? "Người bán" : "Nhà cung cấp", po.partner_name, next.partner_name);
+    diff("SĐT", po.partner_phone, next.partner_phone);
+    diff("CCCD", po.partner_id_card, next.partner_id_card);
+    diff("Địa chỉ", po.partner_address, next.partner_address);
+    diff("Thanh toán", po.payment_method, next.payment_method);
+    diff("Ghi chú", po.note, next.note);
+
+    let supplierId = po.supplier_id;
+    let customerId = po.customer_id;
+    if (po.type === "PURCHASE" && next.partner_name !== po.partner_name) {
+      const [[s]] = await conn.query("SELECT id FROM suppliers WHERE name = ?", [next.partner_name]);
+      supplierId = s
+        ? s.id
+        : (await conn.query("INSERT INTO suppliers (name, phone, address) VALUES (?, ?, ?)", [next.partner_name, next.partner_phone, next.partner_address]))[0].insertId;
+    } else if (po.type === "BUYBACK" && next.partner_phone !== po.partner_phone) {
+      const [[c]] = await conn.query("SELECT id FROM customers WHERE phone = ?", [next.partner_phone]);
+      customerId = c?.id || null;
+    }
+
+    // --- Hàng trong phiếu ---
+    const [rows] = await conn.query("SELECT * FROM purchase_order_items WHERE po_id = ? ORDER BY id", [po.id]);
+    const wanted = new Map((Array.isArray(body.items) ? body.items : []).map((i) => [Number(i.id), i]));
+    for (const id of wanted.keys()) {
+      if (!rows.some((r) => r.id === id)) throw new Error("Có món hàng không thuộc phiếu này.");
+    }
+
+    const plan = rows.map((row) => {
+      const it = wanted.get(row.id) || {};
+      const oldSerials = splitSerials(row.serials);
+      const remove = !!it.remove;
+      const serials = remove ? [] : it.serials === undefined ? oldSerials : splitSerials(it.serials);
+      let qty = remove ? 0 : it.qty === undefined ? row.qty : toInt(it.qty);
+      const cost = it.cost_price === undefined || remove ? Number(row.cost_price) : toInt(it.cost_price);
+      const label = `"${row.product_name}"`;
+      if (serials.length) {
+        if (qty && qty !== serials.length && qty !== row.qty) {
+          throw new Error(`${label}: số lượng (${qty}) khác số Serial (${serials.length}).`);
+        }
+        qty = serials.length;
+      }
+      if (!remove && qty <= 0) throw new Error(`${label}: số lượng phải lớn hơn 0.`);
+      if (cost < 0) throw new Error(`${label}: giá nhập không hợp lệ.`);
+      if (new Set(serials.map((s) => s.toLowerCase())).size !== serials.length) throw new Error(`${label}: Serial bị nhập trùng.`);
+      const name = row.is_new_product && !remove && it.name !== undefined ? String(it.name).trim() || row.product_name : row.product_name;
+      const lower = (list) => new Set(list.map((s) => s.toLowerCase()));
+      const had = lower(oldSerials);
+      const has = lower(serials);
+      return {
+        row, remove, qty, cost, serials, name,
+        removedSn: oldSerials.filter((s) => !has.has(s.toLowerCase())),
+        addedSn: serials.filter((s) => !had.has(s.toLowerCase())),
+      };
+    });
+    if (plan.every((p) => p.remove)) throw new Error("Phiếu phải còn ít nhất 1 món. Muốn bỏ hết thì dùng Hủy phiếu.");
+
+    // Gỡ serial cũ của mọi dòng trước, để chuyển serial sang dòng khác không bị báo trùng
+    for (const p of plan) {
+      if (!p.removedSn.length) continue;
+      const [del] = await conn.query(
+        "DELETE FROM product_serials WHERE serial_number IN (?) AND status = 'IN_STOCK' AND po_id = ?",
+        [p.removedSn, po.id],
+      );
+      if (del.affectedRows !== p.removedSn.length) {
+        throw new Error(`Một số Serial của "${p.row.product_name}" đã bán ra, không bỏ / đổi được.`);
+      }
+    }
+
+    let total = 0;
+    for (const p of plan) {
+      const { row } = p;
+      const sku = row.product_sku;
+      const delta = p.qty - row.qty;
+      const oldCost = Number(row.cost_price);
+      total += p.qty * p.cost;
+
+      if (delta !== 0 || p.cost !== oldCost) {
+        const [[prod]] = await conn.query("SELECT stock, cost_price FROM products WHERE sku = ? FOR UPDATE", [sku]);
+        if (!prod) {
+          if (delta !== 0) throw new Error(`"${row.product_name}" đã bị xóa khỏi kho, không sửa số lượng được.`);
+        } else {
+          const stock = Number(prod.stock) || 0;
+          const newStock = stock + delta;
+          if (newStock < 0) throw new Error(`"${row.product_name}" đã bán bớt, tồn kho (${stock}) không đủ để giảm ${-delta}.`);
+          // Giá vốn bình quân: bỏ phần cũ của phiếu, cộng phần mới. Đã bán bớt cả hàng của phiếu này -> lấy giá mới.
+          let avg = Number(prod.cost_price) || 0;
+          if (!p.remove && stock < row.qty) avg = p.cost;
+          else if (newStock > 0) avg = Math.max(0, Math.round((stock * avg - row.qty * oldCost + p.qty * p.cost) / newStock));
+          await conn.query("UPDATE products SET stock = ?, cost_price = ? WHERE sku = ?", [newStock, avg, sku]);
+          await logMovement(conn, { sku, change: delta, type: "PURCHASE_EDIT", refType: "purchase", refId: po.id, note: `Sửa ${po.code}` });
+        }
+      }
+
+      for (const sn of p.addedSn) {
+        const [[old]] = await conn.query("SELECT id, status, product_sku FROM product_serials WHERE serial_number = ?", [sn]);
+        if (!old) {
+          await conn.query("INSERT INTO product_serials (product_sku, serial_number, status, po_id) VALUES (?, ?, 'IN_STOCK', ?)", [sku, sn, po.id]);
+        } else if (old.status === "IN_STOCK") {
+          throw new Error(`Serial ${sn} đang có sẵn trong kho (mã ${old.product_sku}).`);
+        } else {
+          await conn.query("UPDATE product_serials SET product_sku = ?, status = 'IN_STOCK', invoice_id = NULL, po_id = ? WHERE id = ?", [sku, po.id, old.id]);
+        }
+      }
+
+      if (p.remove) {
+        changes.push(`Bỏ món "${row.product_name}" (SL ${row.qty}, giá ${vnd(oldCost)})`);
+        await conn.query("DELETE FROM purchase_order_items WHERE id = ?", [row.id]);
+        continue;
+      }
+      const label = `"${row.product_name}"`;
+      diff(`${label} tên`, row.product_name, p.name);
+      diff(`${label} số lượng`, row.qty, p.qty);
+      diff(`${label} giá nhập`, vnd(oldCost), vnd(p.cost));
+      diff(`${label} serial`, row.serials, p.serials.join(", "));
+      await conn.query(
+        "UPDATE purchase_order_items SET product_name = ?, qty = ?, cost_price = ?, serials = ? WHERE id = ?",
+        [p.name, p.qty, p.cost, p.serials.join(", ") || null, row.id],
+      );
+      if (p.name !== row.product_name) await conn.query("UPDATE products SET name = ? WHERE sku = ?", [p.name, sku]);
+      if (supplierId && supplierId !== po.supplier_id) await conn.query("UPDATE products SET supplier_id = ? WHERE sku = ?", [supplierId, sku]);
+    }
+
+    // --- Tiền ---
+    const oldPaid = Number(po.paid_amount);
+    let paid;
+    if (body.paid_amount !== undefined && body.paid_amount !== "") paid = toInt(body.paid_amount);
+    else paid = Number(po.debt_amount) > 0 ? oldPaid : total; // trước đó trả đủ thì vẫn coi là trả đủ
+    paid = Math.min(total, Math.max(0, paid));
+    diff("Tổng tiền", vnd(po.total_amount), vnd(total));
+    diff("Đã trả", vnd(oldPaid), vnd(paid));
+
+    if (!changes.length) {
+      await conn.rollback();
+      return res.json({ success: true, unchanged: true, message: "Không có gì thay đổi." });
+    }
+
+    await conn.query(
+      `UPDATE purchase_orders SET supplier_id = ?, customer_id = ?, partner_name = ?, partner_phone = ?, partner_id_card = ?,
+         partner_address = ?, payment_method = ?, note = ?, total_amount = ?, paid_amount = ?, debt_amount = ? WHERE id = ?`,
+      [supplierId, customerId, next.partner_name, next.partner_phone, next.partner_id_card, next.partner_address,
+        next.payment_method, next.note, total, paid, total - paid, po.id],
+    );
+
+    // Sổ quỹ: phiếu chi của phiếu nhập này đổi theo (số tiền, quỹ, người nhận)
+    let moneyChanged = false;
+    if (paid !== oldPaid || next.payment_method !== po.payment_method || next.partner_name !== po.partner_name) {
+      const [[entry]] = await conn.query(
+        "SELECT id FROM cash_entries WHERE ref_type = 'purchase' AND ref_id = ? AND kind IN ('PURCHASE', 'BUYBACK') ORDER BY id LIMIT 1",
+        [po.id],
+      );
+      if (entry && paid > 0) {
+        await conn.query("UPDATE cash_entries SET amount = ?, fund = ?, partner = ? WHERE id = ?", [
+          paid, cashbook.fundOf(next.payment_method), next.partner_name, entry.id,
+        ]);
+      } else if (entry) {
+        await conn.query("DELETE FROM cash_entries WHERE id = ?", [entry.id]);
+      } else if (paid !== oldPaid) {
+        // Phiếu cũ chưa có dòng trong sổ: chỉ ghi phần chênh trả thêm
+        await cashbook.record(conn, po.type === "BUYBACK" ? "BUYBACK" : "PURCHASE", {
+          amount: paid - oldPaid, method: next.payment_method, partner: next.partner_name,
+          ref_type: "purchase", ref_id: po.id, ref_code: po.code,
+        });
+      }
+      moneyChanged = true;
+    }
+
+    const ip = String(req.socket?.remoteAddress || "").replace(/^::ffff:/, "");
+    await conn.query("INSERT INTO purchase_edits (po_id, device_name, ip, changes) VALUES (?, ?, ?, ?)", [
+      po.id, String(req.qvDevice?.name || "Không rõ máy").slice(0, 100), ip.slice(0, 64), changes.join("\n"),
+    ]);
+
+    await conn.commit();
+    if (moneyChanged) cashbook.notify(req);
+    res.json({ success: true, message: `Đã lưu thay đổi phiếu ${po.code}.` });
   } catch (err) {
     await conn.rollback();
     res.status(400).json({ error: err.message });

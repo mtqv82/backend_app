@@ -255,6 +255,20 @@ const SCHEMA = [
     fks: [fk("fk_poi_po", "po_id", "purchase_orders", "id", "CASCADE")],
   },
   {
+    table: "purchase_edits",
+    about: "nhật ký sửa phiếu nhập: máy nào, IP, lúc nào, sửa gì",
+    columns: [
+      ID,
+      col("po_id", "INT NOT NULL"),
+      col("device_name", "VARCHAR(100) NULL"),
+      col("ip", "VARCHAR(64) NULL"),
+      col("changes", "TEXT NOT NULL"),
+      col("created_at", "DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP"),
+    ],
+    indexes: [key("idx_pe_po", "po_id")],
+    fks: [fk("fk_pe_po", "po_id", "purchase_orders", "id", "CASCADE")],
+  },
+  {
     table: "stock_movements",
     about: "thẻ kho",
     columns: [

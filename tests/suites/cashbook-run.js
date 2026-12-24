@@ -333,6 +333,36 @@ const code6 = (day) => day.slice(2).replace(/-/g, "");
     let b = await bal();
     check("Số dư sau bán / thu nợ / trả hàng / nhập / hủy: tiền mặt 5.100.000, ngân hàng 800.000", b.CASH === 5100000 && b.BANK === 800000 && b.total === 5900000, b);
 
+    // ---------------- Sửa phiếu nhập (tồn kho, giá vốn, serial, sổ quỹ, nhật ký) ----------------
+    const prodOf = async (sku) => (await pool.query("SELECT stock, cost_price FROM products WHERE sku = ?", [sku]))[0][0];
+    const before = await prodOf("CPU-001");
+    r = await call("POST", "/purchases", { type: "PURCHASE", partner: { name: "NCC Sửa" }, items: [{ sku: "CPU-001", qty: 2, cost_price: 2000000 }] });
+    const pid = r.data.id;
+    let line = (await call("GET", `/purchases/${pid}`)).data.items[0];
+    r = await call("PUT", `/purchases/${pid}`, { edit_count: 0, payment_method: "Chuyển khoản", items: [{ id: line.id, qty: 3, cost_price: 2100000 }] });
+    let po = (await call("GET", `/purchases/${pid}`)).data;
+    let prod = await prodOf("CPU-001");
+    e = await entriesOf("ref_type = 'purchase' AND ref_id = ?", [pid]);
+    const avg = Math.round((before.stock * Number(before.cost_price) + 3 * 2100000) / (before.stock + 3));
+    check("Sửa SL 2→3, giá: tồn kho và giá vốn theo", r.status === 200 && prod.stock === before.stock + 3 && Math.abs(Number(prod.cost_price) - avg) <= 1, [r, before, prod, avg]);
+    check("Sửa phiếu: tổng tiền + sổ quỹ đổi theo (1 dòng, ngân hàng)", Number(po.total_amount) === 6300000 && Number(po.paid_amount) === 6300000 && e.length === 1 && Number(e[0].amount) === 6300000 && e[0].fund === "BANK", [po, e]);
+    check("Nhật ký: có IP, máy, nội dung", po.edits.length === 1 && po.edits[0].ip === "127.0.0.1" && po.edits[0].device_name && /số lượng: 2 → 3/.test(po.edits[0].changes), po.edits);
+    r = await call("PUT", `/purchases/${pid}`, { edit_count: 0, note: "cũ" });
+    check("Máy mở phiếu cũ không ghi đè được", r.status === 400, r);
+    r = await call("PUT", `/purchases/${pid}`, { items: [{ id: line.id, serials: "SN-A, SN-B" }] });
+    let sn = (await pool.query("SELECT serial_number FROM product_serials WHERE po_id = ?", [pid]))[0];
+    prod = await prodOf("CPU-001");
+    check("Thêm serial: số lượng = số serial", r.status === 200 && sn.length === 2 && prod.stock === before.stock + 2, [r, sn, prod]);
+    r = await call("PUT", `/purchases/${pid}`, { items: [{ id: line.id, remove: true }] });
+    check("Không cho bỏ hết món", r.status === 400, r);
+    r = await call("PUT", `/purchases/${pid}`, {});
+    check("Không đổi gì: không thêm nhật ký", r.data.unchanged === true, r);
+    r = await call("POST", `/purchases/${pid}/cancel`);
+    prod = await prodOf("CPU-001");
+    check("Sửa xong vẫn hủy được, tồn kho về như cũ", r.status === 200 && prod.stock === before.stock, [r, prod]);
+    await pool.query("UPDATE products SET cost_price = ? WHERE sku = 'CPU-001'", [before.cost_price]);
+    await pool.query("DELETE FROM cash_entries WHERE ref_type = 'purchase' AND ref_id = ?", [pid]);
+
     // ---------------- Phiếu thu / chi tự nhập ----------------
     r = await call("POST", "/cashbook", { direction: "OUT", amount: 1200000, fund: "CASH", category: "  Tiền   điện ", partner: "Điện lực", note: "tháng 11" });
     const elec = r.data.entry;
