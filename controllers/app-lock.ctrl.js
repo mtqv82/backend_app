@@ -36,6 +36,12 @@ function setPassword(password, idle) {
   saveLockConf({ salt, hash: hashOf(password, salt), idle_minutes: idle ?? old.idle_minutes ?? DEFAULT_IDLE });
 }
 
+/** Đặt mật khẩu mới không cần mật khẩu cũ — chỉ cho lệnh /quenmk của chủ cửa hàng (services/telegram-bot.js) */
+exports.resetPassword = (password) => {
+  setPassword(password);
+  failures.clear(); // đang bị khóa vì nhập sai thì mở luôn
+};
+
 const validPass = (p) => typeof p === "string" && p.length >= 4 && p.length <= 64;
 const clampIdle = (v) => Math.min(Math.max(Math.round(Number(v) || 0), 0), 240);
 

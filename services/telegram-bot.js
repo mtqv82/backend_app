@@ -35,6 +35,7 @@ const deps = {
   exit: () => process.exit(0),
   release: (o) => startRelease(o),
   underPm2: () => process.env.pm_id !== undefined,
+  appLock: () => require("../controllers/app-lock.ctrl"),
   git: (dir) =>
     new Promise((resolve) =>
       execFile("git", ["-C", dir, "pull", "--ff-only"], { timeout: 120000, windowsHide: true }, (err, out, errOut) =>
@@ -72,6 +73,10 @@ const HELP = [
   "Chỉ chủ cửa hàng:",
   "/doanhthu – doanh thu hôm nay / tháng (nhắn riêng)",
   "/saoluu – sao lưu ngay",
+  "/khoiphuc – xem các bản sao lưu; /khoiphuc <số> để khôi phục (tự sao lưu trước)",
+  "/khoiphucmoinhat – khôi phục bản sao lưu gần nhất",
+  "/quaylai – trở về dữ liệu trước lần khôi phục; /quaylai <số> chọn bản khác",
+  "/quenmk – quên mật khẩu vào app: nhận mật khẩu tạm (nhắn riêng)",
   "/khoidonglai – khởi động lại máy chủ",
   "/capnhat – tải bản mới (git pull) rồi khởi động lại",
   "/phathanh – phát hành bản mới cho máy nhân viên (chạy file 3_Phat_Hanh_Ban_Moi.bat)",
@@ -277,10 +282,93 @@ async function runRelease(chatId) {
   return "🚀 Đã bắt đầu phát hành (kéo code, tăng version, build .exe, copy sang XAMPP).\nMáy chủ sẽ khởi động lại một lần giữa chừng. Mất khoảng vài phút, xong sẽ nhắn kết quả vào đây.";
 }
 
+// ---------- Quên mật khẩu vào app ----------
+// Gửi mật khẩu tạm vào chat riêng TRƯỚC, gửi được mới đổi (không để đổi xong mà chủ không biết mật khẩu).
+async function runResetPassword(chatId, p) {
+  const password = String(crypto.randomInt(0, 1000000)).padStart(6, "0");
+  try {
+    await reply(p.uid, `🔑 Mật khẩu tạm vào app: ${password}\nMở app, nhập mật khẩu này rồi vào Cài đặt → Mật khẩu để đổi lại.`);
+  } catch {
+    return "⚠️ Chưa nhắn riêng được nên CHƯA đổi mật khẩu: mở chat riêng với bot, bấm Start rồi gõ /quenmk lại.";
+  }
+  deps.appLock().resetPassword(password);
+  return String(chatId) === p.uid ? "✅ Đã đổi sang mật khẩu tạm ở trên." : "✅ Đã đổi mật khẩu vào app. Mật khẩu tạm đã nhắn riêng cho bạn.";
+}
+
+// ---------- Khôi phục database ----------
+let io = null;
+const setIo = (x) => (io = x);
+const listed = new Map(); // chatId -> { files, exp }: số thứ tự ứng với danh sách vừa gửi
+const BACKUP_TYPE = { "tu-dong": "tự động", "bam-tay": "bấm tay", "truoc-khoi-phuc": "trước khôi phục", "truoc-cap-nhat": "trước cập nhật" };
+const backupLabel = (x) => `${timeText(new Date(x.at))} · ${BACKUP_TYPE[x.type] || x.type || ""} · ${(x.size / 1024).toFixed(0)} KB`;
+
+// Bản "trước khôi phục" để thành mục riêng: /khoiphuc không lẫn vào, /quaylai dùng để trở về
+const UNDO_TYPE = "truoc-khoi-phuc";
+async function backupGroups() {
+  const all = await deps.backup().list(deps.backup().dir());
+  return { normal: all.filter((x) => x.type !== UNDO_TYPE), undo: all.filter((x) => x.type === UNDO_TYPE) };
+}
+const numbered = (list) => list.map((x, i) => `${i + 1}. ${backupLabel(x)}`);
+
+function askRestore(item, msg) {
+  const ask = `KHÔI PHỤC database về bản ${backupLabel(item)}?\nTOÀN BỘ dữ liệu hiện tại của mọi máy sẽ bị thay. Dữ liệu nhập sau thời điểm đó sẽ mất khỏi phần mềm.\nPhần mềm sao lưu dữ liệu hiện tại trước (quay lại được bằng /quaylai), sao lưu không được thì không khôi phục.`;
+  return askConfirm("khoiphuc", msg, { file: item.file, ask });
+}
+
+// kind: "normal" (/khoiphuc) | "undo" (/quaylai)
+async function cmdRestore(kind, arg, msg) {
+  const chatId = msg.chat.id;
+  const groups = await backupGroups();
+  const top = groups[kind].slice(0, 10);
+  const key = `${chatId}:${kind}`;
+  const n = arg.trim();
+  if (!n) {
+    listed.set(key, { files: top.map((x) => x.file), exp: Date.now() + 15 * 60 * 1000 });
+    const lines = [];
+    if (kind === "normal") {
+      lines.push("🗂 CÁC BẢN SAO LƯU (mới nhất trước)", ...(top.length ? numbered(top) : ["Chưa có. Gõ /saoluu để tạo."]));
+      if (top.length) lines.push("Gõ: /khoiphuc <số>  hoặc /khoiphucmoinhat");
+      const undo = groups.undo.slice(0, 5);
+      if (undo.length) lines.push("", "↩️ BẢN LƯU TRƯỚC KHÔI PHỤC", ...numbered(undo), "Gõ: /quaylai  hoặc /quaylai <số>");
+    } else {
+      if (!top.length) return reply(chatId, "Chưa khôi phục lần nào nên chưa có bản để quay lại.");
+      lines.push("↩️ BẢN LƯU TRƯỚC KHÔI PHỤC (mới nhất trước)", ...numbered(top), "", "Gõ: /quaylai <số>");
+    }
+    return reply(chatId, lines.join("\n"));
+  }
+  const last = listed.get(key);
+  const files = last && last.exp > Date.now() ? last.files : top.map((x) => x.file);
+  const item = /^\d{1,2}$/.test(n) ? groups[kind].find((x) => x.file === files[Number(n) - 1]) : null;
+  if (!item) return reply(chatId, `Không có số đó. Gõ /${kind === "undo" ? "quaylai" : "khoiphuc"} để xem danh sách.`);
+  return askRestore(item, msg);
+}
+
+/** /khoiphucmoinhat và /quaylai không kèm số: lấy thẳng bản mới nhất của mục */
+async function cmdRestoreLatest(kind, msg) {
+  const [item] = (await backupGroups())[kind];
+  if (!item) return reply(msg.chat.id, kind === "undo" ? "Chưa khôi phục lần nào nên chưa có bản để quay lại." : "Chưa có bản sao lưu nào. Gõ /saoluu để tạo.");
+  return askRestore(item, msg);
+}
+
+async function runRestore(chatId, p) {
+  await reply(chatId, "⏳ Đang sao lưu dữ liệu hiện tại rồi khôi phục... Đừng nhập liệu trên các máy.");
+  io?.emit("backup:restoring", { file: p.file });
+  try {
+    const r = await deps.backup().restore(p.file);
+    io?.emit("backup:restored", { file: r.file, at: r.at });
+    return `✅ Đã khôi phục xong từ ${r.file}\nDữ liệu trước khi khôi phục được lưu ở: ${r.before}${r.warn ? `\n⚠️ ${r.warn}` : ""}`;
+  } catch (e) {
+    io?.emit("backup:restore-failed", { file: p.file, error: e.message });
+    return `❌ Khôi phục lỗi: ${e.code === "BUSY" ? "đang sao lưu / khôi phục, chờ xong rồi thử lại" : e.message}`;
+  }
+}
+
 // ---------- Lệnh cần xác nhận ----------
 const pending = new Map(); // nonce -> { cmd, uid, chatId, exp }
 const DANGER = {
   saoluu: { ask: "Sao lưu database ngay bây giờ?", run: runBackup },
+  quenmk: { ask: "Đổi mật khẩu vào app sang mật khẩu tạm? Mật khẩu cũ sẽ không dùng được nữa.", run: runResetPassword },
+  khoiphuc: { run: runRestore }, // câu hỏi soạn riêng theo bản sao lưu đã chọn
   khoidonglai: { ask: "Khởi động lại máy chủ? Các máy đang dùng sẽ mất kết nối khoảng 10–30 giây.", run: runRestart },
   capnhat: { ask: "Tải bản mới (git pull) rồi khởi động lại máy chủ?", run: runUpdate },
   phathanh: {
@@ -321,11 +409,11 @@ async function runUpdate(chatId) {
   return null;
 }
 
-async function askConfirm(cmd, msg) {
+async function askConfirm(cmd, msg, data = {}) {
   const nonce = crypto.randomBytes(6).toString("hex");
-  pending.set(nonce, { cmd, uid: String(msg.from.id), chatId: msg.chat.id, exp: Date.now() + CONFIRM_MS });
+  pending.set(nonce, { ...data, cmd, uid: String(msg.from.id), chatId: msg.chat.id, exp: Date.now() + CONFIRM_MS });
   for (const [k, v] of pending) if (v.exp < Date.now()) pending.delete(k);
-  await reply(msg.chat.id, `⚠️ ${DANGER[cmd].ask}`, {
+  await reply(msg.chat.id, `⚠️ ${data.ask || DANGER[cmd].ask}`, {
     reply_to_message_id: msg.message_id,
     reply_markup: { inline_keyboard: [[{ text: "✅ Xác nhận", callback_data: `ok:${nonce}` }, { text: "✖ Hủy", callback_data: `no:${nonce}` }]] },
   });
@@ -347,7 +435,7 @@ async function onCallback(cb) {
   }
   if (act !== "ok") return reply(p.chatId, "✖ Đã hủy.");
   console.log(`[Telegram] Chủ (${p.uid}) xác nhận lệnh /${p.cmd}`);
-  const out = await DANGER[p.cmd].run(p.chatId);
+  const out = await DANGER[p.cmd].run(p.chatId, p);
   if (out) await reply(p.chatId, out);
 }
 
@@ -398,6 +486,15 @@ async function onMessage(msg) {
           return await reply(chatId, "⚠️ Chưa nhắn riêng được: mở chat riêng với bot, bấm Start rồi gõ lại.", { reply_to_message_id: msg.message_id });
         }
       }
+      case "khoiphuc":
+        if (!owner) return await reply(chatId, "⛔ Lệnh này chỉ chủ cửa hàng dùng được.", { reply_to_message_id: msg.message_id });
+        return await cmdRestore("normal", arg, msg);
+      case "khoiphucmoinhat":
+      case "quaylai":
+        if (!owner) return await reply(chatId, "⛔ Lệnh này chỉ chủ cửa hàng dùng được.", { reply_to_message_id: msg.message_id });
+        if (cmd === "khoiphucmoinhat") return await cmdRestoreLatest("normal", msg);
+        return arg.trim() ? await cmdRestore("undo", arg, msg) : await cmdRestoreLatest("undo", msg);
+      case "quenmk":
       case "saoluu":
       case "khoidonglai":
       case "capnhat":
@@ -462,7 +559,8 @@ async function loop() {
   polling = false;
 }
 
-function start() {
+function start(socketIo) {
+  if (socketIo) setIo(socketIo); // khôi phục xong thì các máy đang mở tự tải lại
   if (running) return;
   running = true;
   telegram.setChatSource(() => (polling ? [...chats.values()] : null));

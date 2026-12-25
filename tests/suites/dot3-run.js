@@ -352,6 +352,68 @@ async function botTests() {
   await cb(lastTo().body.reply_markup.inline_keyboard[0][0].callback_data, OWNER);
   check("đang phát hành dở: báo lỗi, không chạy lần 2", texts().some((t) => /Chưa phát hành được: Đang có một đợt/.test(t)), texts());
 
+  console.log("--- /khoiphuc, /quenmk ---");
+  const restored = [];
+  const passwords = [];
+  const items = [
+    { file: "qv_moi.sql", at: new Date(), type: "tu-dong", size: 2048 },
+    { file: "qv_cu.sql", at: new Date(Date.now() - 86400000), type: "bam-tay", size: 1024 },
+  ];
+  bot._setDeps({
+    backup: () => ({ state: {}, dir: () => "D:/SaoLuu", list: async () => items, restore: async (f) => (restored.push(f), { file: f, before: "qv_truoc.sql", warn: "" }) }),
+    appLock: () => ({ resetPassword: (p) => passwords.push(p) }),
+  });
+  clear();
+  await say("/khoiphuc");
+  check("nhân viên gõ /khoiphuc: từ chối", /chỉ chủ/.test(texts()[0]), texts());
+  clear();
+  await say("/quenmk");
+  check("nhân viên gõ /quenmk: từ chối, không đổi", /chỉ chủ/.test(texts()[0]) && !passwords.length, texts());
+  clear();
+  await say("/khoiphuc", OWNER);
+  check("/khoiphuc: liệt kê có đánh số", /1\. [\s\S]*2\. /.test(texts()[0]), texts());
+  clear();
+  await say("/khoiphuc 9", OWNER);
+  check("/khoiphuc số sai: báo, không hỏi xác nhận", /Không có số đó/.test(texts()[0]) && !lastTo().body.reply_markup, texts());
+  clear();
+  await say("/khoiphuc 2", OWNER);
+  const askR = lastTo();
+  check("/khoiphuc 2: hỏi xác nhận, chưa chạy", /KHÔI PHỤC database/.test(askR.body.text) && !restored.length, askR);
+  await cb(askR.body.reply_markup.inline_keyboard[0][0].callback_data, OWNER);
+  check("xác nhận: khôi phục đúng bản số 2, báo file sao lưu trước đó", restored.join() === "qv_cu.sql" && texts().some((t) => /qv_truoc\.sql/.test(t)), { restored, t: texts() });
+  clear();
+  await say("/quenmk", OWNER);
+  await cb(lastTo().body.reply_markup.inline_keyboard[0][0].callback_data, OWNER);
+  const dm = out.find((x) => x.method === "sendMessage" && /Mật khẩu tạm vào app: \d{6}/.test(x.body.text));
+  check("/quenmk: mật khẩu tạm nhắn riêng, khớp mật khẩu đã đặt", dm && String(dm.body.chat_id) === "111" && passwords.length === 1 && dm.body.text.includes(passwords[0]), { dm, passwords });
+  check("/quenmk: nhóm không thấy mật khẩu", !out.some((x) => x.body.chat_id === -100 && x.body.text?.includes(passwords[0])), out);
+
+  console.log("--- /khoiphucmoinhat, /quaylai ---");
+  const ok = async () => cb(lastTo().body.reply_markup.inline_keyboard[0][0].callback_data, OWNER);
+  items.unshift({ file: "qv_truoc_kp.sql", at: new Date(Date.now() + 1000), type: "truoc-khoi-phuc", size: 1024 });
+  restored.length = 0;
+  clear();
+  await say("/khoiphuc", OWNER);
+  check("/khoiphuc: bản trước khôi phục nằm mục riêng, không đánh số chung", /CÁC BẢN SAO LƯU[\s\S]*1\. .*tự động[\s\S]*TRƯỚC KHÔI PHỤC\n1\. /.test(texts()[0]), texts());
+  clear();
+  await say("/khoiphucmoinhat", OWNER);
+  await ok();
+  check("/khoiphucmoinhat: lấy bản thường mới nhất, bỏ qua bản trước khôi phục", restored.join() === "qv_moi.sql", restored);
+  restored.length = 0;
+  clear();
+  await say("/quaylai", OWNER);
+  check("/quaylai: hỏi xác nhận trước", /KHÔI PHỤC database/.test(texts()[0]) && !restored.length, texts());
+  await ok();
+  check("/quaylai: trở về bản lưu trước khôi phục", restored.join() === "qv_truoc_kp.sql", restored);
+  clear();
+  await say("/quaylai");
+  await say("/khoiphucmoinhat");
+  check("nhân viên gõ 2 lệnh mới: từ chối", texts().length === 2 && texts().every((t) => /chỉ chủ/.test(t)), texts());
+  items.shift();
+  clear();
+  await say("/quaylai", OWNER);
+  check("chưa khôi phục lần nào: /quaylai báo chưa có", /chưa có bản để quay lại/.test(texts()[0]), texts());
+
   console.log("--- Cài đặt lệnh Telegram ---");
   let r = await call("PUT", "/api/telegram", { ...asA, body: { owners: "222", commands: true } });
   check("máy trạm đổi ID chủ: 403, không đổi", r.status === 403 && conf.telegram.owners.join() === "111", { r, owners: conf.telegram.owners });
