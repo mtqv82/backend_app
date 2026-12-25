@@ -8,6 +8,7 @@ router.get("/", ctrl.getPurchases);
 router.post("/", ctrl.createPurchase);
 router.get("/:id", ctrl.getPurchaseById);
 router.put("/:id", ctrl.updatePurchase);
+router.post("/:id/pay", ctrl.payPurchase);
 router.post("/:id/cancel", ctrl.cancelPurchase);
 
 module.exports = router;

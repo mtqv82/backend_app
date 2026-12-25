@@ -49,6 +49,7 @@ const errorReport = require("./services/error-report");
 const { dedupe } = require("./middlewares/dedupe");
 const { dupGuard } = require("./middlewares/dup-guard");
 const { staleGuard } = require("./middlewares/stale-guard");
+const { notifyDelete } = require("./middlewares/notify-delete");
 
 // Báo lỗi về Telegram: bắt console.error + máy chủ sập (xem services/error-report.js)
 errorReport.init();
@@ -121,6 +122,7 @@ io.use(socketAuth);
 // Bấm đúp / gửi lại cùng 1 đơn -> trả kết quả lần đầu, không tạo thêm (middlewares/dedupe.js)
 app.use("/api", dedupe);
 app.use("/api", dupGuard); // 2 máy cùng tạo 1 đơn: hỏi "Vẫn tạo?" (kiểm kê: chỉ 1 phiếu đang mở)
+app.use("/api", notifyDelete); // máy nào xóa gì -> báo chuông + Telegram
 app.use("/api", staleGuard); // máy khác vừa sửa đơn này: hỏi trước khi ghi đè
 
 app.get("/api/status", async (req, res) => {

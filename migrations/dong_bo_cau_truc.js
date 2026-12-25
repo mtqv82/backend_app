@@ -526,7 +526,7 @@ const SCHEMA = [
       col("direction", "VARCHAR(3) NOT NULL COMMENT 'IN = thu, OUT = chi'"),
       col("fund", "VARCHAR(10) NOT NULL DEFAULT 'CASH' COMMENT 'CASH = tiền mặt, BANK = ngân hàng'"),
       col("amount", "BIGINT NOT NULL"),
-      col("kind", "VARCHAR(20) NOT NULL COMMENT 'SALE, DEBT, REFUND, PURCHASE, BUYBACK, PURCHASE_CANCEL, MANUAL, TRANSFER, ADJUST'"),
+      col("kind", "VARCHAR(20) NOT NULL COMMENT 'SALE, DEBT, REFUND, PURCHASE, BUYBACK, PURCHASE_CANCEL, SUPPLIER_DEBT, MANUAL, TRANSFER, ADJUST'"),
       col("category", "VARCHAR(100) NOT NULL COMMENT 'Loại thu / chi (Bán hàng, Tiền điện, Lương...)'"),
       col("pnl", "TINYINT(1) NOT NULL DEFAULT 0 COMMENT '1 = tính vào lãi lỗ (chi phí / thu nhập khác)'"),
       col("partner", "VARCHAR(255) NULL COMMENT 'Người nộp / người nhận'"),

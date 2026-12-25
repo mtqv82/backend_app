@@ -11,7 +11,7 @@ const WINDOW_MS = 10 * 1000;
 const POST_PATHS = [
   /^\/products\/?$/, /^\/products\/import\/?$/, /^\/customers\/?$/, /^\/suppliers\/?$/,
   /^\/checkout\/?$/, /^\/checkout\/pay-debt\/?$/, /^\/debts\/pay\/?$/, /^\/invoices\/return\/?$/,
-  /^\/purchases\/?$/, /^\/purchases\/\d+\/cancel\/?$/, /^\/quotations\/?$/, /^\/repairs\/?$/, /^\/services\/?$/,
+  /^\/purchases\/?$/, /^\/(purchases|suppliers)\/\d+\/pay\/?$/, /^\/purchases\/\d+\/cancel\/?$/, /^\/quotations\/?$/, /^\/repairs\/?$/, /^\/services\/?$/,
   /^\/stock-counts\/?$/, /^\/cashbook\/?$/, /^\/cashbook\/transfer\/?$/, /^\/cashbook\/count\/?$/,
   /^\/warranties\/?$/, /^\/video\/templates\/?$/, /^\/video\/templates\/\d+\/copy\/?$/, /^\/video\/projects\/?$/,
   /^\/notifications\/?$/,

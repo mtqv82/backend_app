@@ -4,6 +4,11 @@ const cashbook = require("./cashbook.ctrl");
 const { detectBrandFromDb } = require("../services/brand");
 const { defaultWarranty } = require("../services/warranty-default");
 
+// Báo Telegram + chuông: máy nào vừa làm gì với phiếu nhập
+const tell = (req, title, body = "") =>
+  require("../services/notify").activity(req, { type: "nhap-hang", title, body, link: "page-purchases" });
+const money = (n) => `${Number(n || 0).toLocaleString("vi-VN")}đ`;
+
 const toInt = (v) => Math.round(Number(String(v ?? "").replace(/[^0-9.-]/g, "")) || 0);
 
 const splitSerials = (v) =>
@@ -116,7 +121,11 @@ exports.getPurchaseById =async (req, res) => {
       "SELECT device_name, ip, changes, created_at FROM purchase_edits WHERE po_id = ? ORDER BY id DESC",
       [po.id],
     );
-    res.json({ ...po, items, edits });
+    const [payments] = await db.query(
+      "SELECT created_at, amount, fund, note FROM cash_entries WHERE ref_type = 'purchase' AND ref_id = ? AND kind = 'SUPPLIER_DEBT' ORDER BY id",
+      [po.id],
+    );
+    res.json({ ...po, items, edits, payments });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -269,6 +278,8 @@ exports.createPurchase = async (req, res) => {
 
     await conn.commit();
     if (paid > 0) cashbook.notify(req);
+    tell(req, `📦 ${type === "BUYBACK" ? "Thu mua" : "Nhập hàng"} ${code}: ${money(total)}`,
+      `${partnerName}${total - paid > 0 ? ` · còn nợ ${money(total - paid)}` : ""}`);
     res.json({ success: true, id: poId, code, total, paid, debt: total - paid, message: `Đã lưu phiếu ${code}` });
   } catch (err) {
     await conn.rollback();
@@ -310,18 +321,34 @@ exports.cancelPurchase = async (req, res) => {
     }
     await conn.query("UPDATE purchase_orders SET status = 'CANCELLED', cancelled_at = NOW(), debt_amount = 0 WHERE id = ?", [po.id]);
     // Sổ quỹ: tiền đã trả cho phiếu này coi như được trả lại (NCC / người bán hoàn lại)
-    const back = await cashbook.record(conn, "PURCHASE_CANCEL", {
-      amount: po.paid_amount,
-      method: po.payment_method,
-      partner: po.partner_name,
-      category: po.type === "BUYBACK" ? "Hủy phiếu thu mua" : "Hủy phiếu nhập",
-      note: `Hủy ${po.code}`,
-      ref_type: "purchase",
-      ref_id: po.id,
-      ref_code: po.code,
+    const [spent] = await conn.query(
+      `SELECT fund, SUM(amount) v FROM cash_entries
+       WHERE ref_type = 'purchase' AND ref_id = ? AND kind IN ('PURCHASE', 'BUYBACK', 'SUPPLIER_DEBT') GROUP BY fund`,
+      [po.id],
+    );
+    let left = Number(po.paid_amount);
+    const refunds = spent.map((r) => {
+      const amount = Math.min(left, Number(r.v));
+      left -= amount;
+      return { fund: r.fund, amount };
     });
+    if (left > 0) refunds.push({ method: po.payment_method, amount: left }); // phiếu cũ chưa ghi sổ
+    let back = false;
+    for (const r of refunds) {
+      const done = await cashbook.record(conn, "PURCHASE_CANCEL", {
+        ...r,
+        partner: po.partner_name,
+        category: po.type === "BUYBACK" ? "Hủy phiếu thu mua" : "Hủy phiếu nhập",
+        note: `Hủy ${po.code}`,
+        ref_type: "purchase",
+        ref_id: po.id,
+        ref_code: po.code,
+      });
+      back = back || !!done;
+    }
     await conn.commit();
     if (back) cashbook.notify(req);
+    tell(req, `🚫 Hủy phiếu ${po.code}: ${money(po.total_amount)}`, po.partner_name);
     res.json({ success: true, message: `Đã hủy phiếu ${po.code} và trừ lại tồn kho.` });
   } catch (err) {
     await conn.rollback();
@@ -494,6 +521,12 @@ exports.updatePurchase = async (req, res) => {
     if (body.paid_amount !== undefined && body.paid_amount !== "") paid = toInt(body.paid_amount);
     else paid = Number(po.debt_amount) > 0 ? oldPaid : total; // trước đó trả đủ thì vẫn coi là trả đủ
     paid = Math.min(total, Math.max(0, paid));
+    const [[{ v: repaidRaw }]] = await conn.query(
+      "SELECT COALESCE(SUM(amount), 0) v FROM cash_entries WHERE ref_type = 'purchase' AND ref_id = ? AND kind = 'SUPPLIER_DEBT'",
+      [po.id],
+    );
+    const repaid = Number(repaidRaw);
+    if (paid < repaid) throw new Error(`Phiếu đã trả nợ ${money(repaid)} (có trong Sổ quỹ), số đã trả không được nhỏ hơn.`);
     diff("Tổng tiền", vnd(po.total_amount), vnd(total));
     diff("Đã trả", vnd(oldPaid), vnd(paid));
 
@@ -516,9 +549,9 @@ exports.updatePurchase = async (req, res) => {
         "SELECT id FROM cash_entries WHERE ref_type = 'purchase' AND ref_id = ? AND kind IN ('PURCHASE', 'BUYBACK') ORDER BY id LIMIT 1",
         [po.id],
       );
-      if (entry && paid > 0) {
+      if (entry && paid - repaid > 0) {
         await conn.query("UPDATE cash_entries SET amount = ?, fund = ?, partner = ? WHERE id = ?", [
-          paid, cashbook.fundOf(next.payment_method), next.partner_name, entry.id,
+          paid - repaid, cashbook.fundOf(next.payment_method), next.partner_name, entry.id,
         ]);
       } else if (entry) {
         await conn.query("DELETE FROM cash_entries WHERE id = ?", [entry.id]);
@@ -539,6 +572,7 @@ exports.updatePurchase = async (req, res) => {
 
     await conn.commit();
     if (moneyChanged) cashbook.notify(req);
+    tell(req, `✏️ Sửa phiếu ${po.code}`, changes.join("\n").slice(0, 1500));
     res.json({ success: true, message: `Đã lưu thay đổi phiếu ${po.code}.` });
   } catch (err) {
     await conn.rollback();
@@ -547,6 +581,54 @@ exports.updatePurchase = async (req, res) => {
     conn.release();
   }
 };
+
+// ================== TRẢ NỢ NHÀ CUNG CẤP / NGƯỜI BÁN ==================
+// Mỗi lần trả ghi 1 dòng chi trong sổ quỹ (kind SUPPLIER_DEBT) theo ngày trả.
+async function payOrder(conn, po, amount, method, note) {
+  await conn.query("UPDATE purchase_orders SET paid_amount = paid_amount + ?, debt_amount = debt_amount - ? WHERE id = ?", [amount, amount, po.id]);
+  await cashbook.record(conn, "SUPPLIER_DEBT", {
+    amount, method, partner: po.partner_name, note: note || `Trả nợ ${po.code}`,
+    ref_type: "purchase", ref_id: po.id, ref_code: po.code,
+  });
+}
+
+// body: { amount, payment_method, note }. Trả theo 1 phiếu (:id) hoặc theo NCC (trả phiếu cũ trước).
+async function pay(req, res, where) {
+  const conn = await db.getConnection();
+  try {
+    const amount = toInt(req.body?.amount);
+    const method = String(req.body?.payment_method || "Tiền mặt");
+    const note = String(req.body?.note || "").trim();
+    await conn.beginTransaction();
+    const [orders] = await conn.query(
+      `SELECT * FROM purchase_orders WHERE ${where} = ? AND status = 'COMPLETED' AND debt_amount > 0 ORDER BY created_at, id FOR UPDATE`,
+      [req.params.id],
+    );
+    const debt = orders.reduce((s, o) => s + Number(o.debt_amount), 0);
+    if (debt <= 0) throw new Error("Không còn nợ.");
+    if (amount <= 0 || amount > debt) throw new Error(`Số tiền trả phải từ 1 đến ${money(debt)}.`);
+    let left = amount;
+    const paidCodes = [];
+    for (const po of orders) {
+      if (left <= 0) break;
+      const part = Math.min(left, Number(po.debt_amount));
+      await payOrder(conn, po, part, method, note);
+      paidCodes.push(po.code);
+      left -= part;
+    }
+    await conn.commit();
+    cashbook.notify(req);
+    tell(req, `💸 Trả nợ ${money(amount)} cho ${orders[0].partner_name}`, `Phiếu: ${paidCodes.join(", ")} · còn nợ ${money(debt - amount)}`);
+    res.json({ success: true, message: `Đã trả ${money(amount)}. Còn nợ ${money(debt - amount)}.` });
+  } catch (err) {
+    await conn.rollback();
+    res.status(400).json({ error: err.message });
+  } finally {
+    conn.release();
+  }
+}
+exports.payPurchase = (req, res) => pay(req, res, "id");
+exports.paySupplier = (req, res) => pay(req, res, "supplier_id");
 
 // ================== THẺ KHO ==================
 exports.getStockMovements = async (req, res) => {

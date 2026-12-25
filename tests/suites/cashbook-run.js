@@ -140,6 +140,7 @@ const code6 = (day) => day.slice(2).replace(/-/g, "");
     app.use("/api/invoices", require(path.join(BACKEND, "routes", "invoice.route.js")));
     app.use("/api/debts", require(path.join(BACKEND, "routes", "debt.routes.js")));
     app.use("/api/purchases", require(path.join(BACKEND, "routes", "purchase.routes.js")));
+    app.use("/api/suppliers", require(path.join(BACKEND, "routes", "supplier.routes.js")));
     app.use("/api/cashbook", require(path.join(BACKEND, "routes", "cashbook.routes.js")));
     server = await new Promise((r) => {
       const s = app.listen(0, "127.0.0.1", () => r(s));
@@ -362,6 +363,31 @@ const code6 = (day) => day.slice(2).replace(/-/g, "");
     check("Sửa xong vẫn hủy được, tồn kho về như cũ", r.status === 200 && prod.stock === before.stock, [r, prod]);
     await pool.query("UPDATE products SET cost_price = ? WHERE sku = 'CPU-001'", [before.cost_price]);
     await pool.query("DELETE FROM cash_entries WHERE ref_type = 'purchase' AND ref_id = ?", [pid]);
+
+    // ---------------- Trả nợ nhà cung cấp ----------------
+    r = await call("POST", "/purchases", { type: "PURCHASE", partner: { name: "NCC Nợ" }, items: [{ sku: "CPU-001", qty: 1, cost_price: 1000000 }], paid_amount: 200000 });
+    const debtPo = r.data.id;
+    const poOf = async () => (await call("GET", `/purchases/${debtPo}`)).data;
+    const supplierId = (await poOf()).supplier_id;
+    r = await call("POST", `/purchases/${debtPo}/pay`, { amount: 900000 });
+    check("Trả quá số nợ: từ chối", r.status === 400, r);
+    r = await call("POST", `/purchases/${debtPo}/pay`, { amount: 300000, payment_method: "Chuyển khoản" });
+    let dp = await poOf();
+    e = await entriesOf("kind = 'SUPPLIER_DEBT'");
+    check("Trả 300.000: nợ còn 500.000, chi ngân hàng", r.status === 200 && Number(dp.debt_amount) === 500000 && Number(dp.paid_amount) === 500000 && e.length === 1 && e[0].fund === "BANK" && e[0].direction === "OUT" && dp.payments.length === 1, [r, dp, e]);
+    r = await call("POST", `/suppliers/${supplierId}/pay`, { amount: 100000 });
+    check("Trả theo NCC", r.status === 200 && Number((await poOf()).debt_amount) === 400000, r);
+    r = await call("PUT", `/purchases/${debtPo}`, { paid_amount: 100000 });
+    check("Sửa phiếu: không cho đã trả nhỏ hơn tiền đã trả nợ", r.status === 400, r);
+    r = await call("PUT", `/purchases/${debtPo}`, { paid_amount: 700000 });
+    e = await entriesOf("ref_type = 'purchase' AND ref_id = ? AND direction = 'OUT'", [debtPo]);
+    check("Sửa đã trả 700.000: tổng chi trong sổ đúng 700.000, lần trả nợ giữ nguyên", r.status === 200 && e.reduce((s, x) => s + Number(x.amount), 0) === 700000 && e.length === 3, [r, e]);
+    r = await call("POST", `/purchases/${debtPo}/cancel`);
+    e = await entriesOf("ref_type = 'purchase' AND ref_id = ?", [debtPo]);
+    const net = {};
+    e.forEach((x) => (net[x.fund] = (net[x.fund] || 0) + (x.direction === "IN" ? 1 : -1) * Number(x.amount)));
+    check("Hủy phiếu đã trả nhiều lần: hoàn đúng từng quỹ", r.status === 200 && net.CASH === 0 && net.BANK === 0, [r, net, e]);
+    await pool.query("DELETE FROM cash_entries WHERE ref_type = 'purchase' AND ref_id = ?", [debtPo]);
 
     // ---------------- Phiếu thu / chi tự nhập ----------------
     r = await call("POST", "/cashbook", { direction: "OUT", amount: 1200000, fund: "CASH", category: "  Tiền   điện ", partner: "Điện lực", note: "tháng 11" });

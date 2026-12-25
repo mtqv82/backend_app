@@ -21,6 +21,7 @@ const AUTO = {
   PURCHASE: { dir: "OUT", category: "Nhập hàng" },
   BUYBACK: { dir: "OUT", category: "Thu mua đồ cũ" },
   PURCHASE_CANCEL: { dir: "IN", category: "Hủy phiếu nhập" },
+  SUPPLIER_DEBT: { dir: "OUT", category: "Trả nợ NCC" },
 };
 // Tiền chủ bỏ vào / rút ra, vay mượn: không phải lãi lỗ
 const NOT_PNL = /(góp|rút|bỏ thêm)\s*(tiền|vốn)|\bvay\b|trả nợ vay/i;
