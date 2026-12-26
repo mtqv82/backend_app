@@ -54,9 +54,9 @@ async function run(name, fn) {
   // ---------- Mục 1: sửa nhanh hóa đơn ----------
   const detailRules = [
     [/^SELECT invoice_id FROM invoice_details/, [[{ invoice_id: 5 }]]],
-    [/^SELECT qty, product_sku, invoice_id, is_service FROM invoice_details/, [[{ qty: 1, product_sku: "RAM-ABC", invoice_id: 5, is_service: 0 }]]],
+    [/^SELECT qty, product_sku, invoice_id, is_service, serials FROM invoice_details/, [[{ qty: 1, product_sku: "RAM-ABC", invoice_id: 5, is_service: 0 }]]],
     [/^SELECT SUM\(qty \* price\)/, [[{ new_sub_total: "3200000.00" }]]],
-    [/^SELECT discount, vat_amount FROM invoices/, [[{ discount: "0.00", vat_amount: "0.00" }]]],
+    [/^SELECT discount, vat_amount, .* FROM invoices/, [[{ discount: "0.00", vat_amount: "0.00", final_total: "1000000.00", paid_amount: "0.00", payment_method: "Tiền mặt", customer_name: "Khách" }]]],
   ];
 
   for (const [input, expected] of [["1.600.000", 1600000], ["160.000", 160000], ["1,600,000 đ", 1600000], ["1600000", 1600000], ["", 0]]) {

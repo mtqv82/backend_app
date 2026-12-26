@@ -569,6 +569,23 @@ function fakeRun(provider) {
     check("Kết nối lại trang 111 (dài hạn)", r.status === 200 && r.json.page_id === "111" && r.json.long_lived === true, r.json);
 
     // ================== MẪU BÀI ĐĂNG ==================
+    // Nhiều mẫu tự thêm
+    r = await api("PUT", "/fb/templates", { templates: [{ id: "m1", name: " Laptop ", text: "  BÀI LAPTOP  " }], use: "m1" });
+    check("Thêm mẫu + chọn dùng", r.status === 200 && r.json.use === "m1" && r.json.extra_templates[0].name === "Laptop" && r.json.extra_templates[0].text === "BÀI LAPTOP", r.json);
+    check("AI dùng đúng mẫu đã chọn", fb.pickTemplate(fakeConfig.ai) === "BÀI LAPTOP");
+    r = await api("PUT", "/fb/templates", { templates: [{ id: "m1", name: "Trống", text: " " }] });
+    check("Mẫu trống: từ chối, giữ danh sách cũ", r.status === 400 && fakeConfig.ai.fb_extra_templates[0].text === "BÀI LAPTOP", r.json);
+    const conf = { fb_template: "CHÍNH", fb_extra_templates: fakeConfig.ai.fb_extra_templates, fb_use: "random" };
+    const first = [{ role: "user", content: "viết bài" }];
+    const got = fb.pickTemplate(conf, first);
+    check("Ngẫu nhiên: hỏi tiếp trong cùng cuộc không đổi mẫu", [...Array(20)].every(() => fb.pickTemplate(conf, [...first, {}, {}]) === got));
+    check("Ngẫu nhiên: cuộc mới có lúc ra mẫu khác", new Set([...Array(60)].map(() => fb.pickTemplate(conf, first))).size === 2);
+    r = await api("PUT", "/fb/templates", { templates: fakeConfig.ai.fb_extra_templates, use: "auto" });
+    const prompt = fb.templatePrompt({ ...conf, fb_use: "auto" }, first);
+    check("AI tự chọn: gửi đủ các mẫu kèm tên", r.json.use === "auto" && /BÀI MẪU "Mẫu chính":\n"""\nCHÍNH/.test(prompt) && /BÀI MẪU "Laptop":\n"""\nBÀI LAPTOP/.test(prompt) && /Tự chọn MỘT mẫu/.test(prompt), prompt);
+    check("Chỉ có mẫu chính mà chọn tự động -> lời dặn như thường", fb.templatePrompt({ fb_template: "CHÍNH", fb_extra_templates: [], fb_use: "auto" }, first) === fb.fbPrompt("CHÍNH"));
+    r = await api("PUT", "/fb/templates", { templates: [], use: "m1" });
+    check("Xóa hết mẫu thêm -> về mẫu chính", r.status === 200 && r.json.use === "main" && r.json.extra_templates.length === 0, r.json);
     r = await api("PUT", "/fb/template", {});
     check("Lưu mẫu: thiếu nội dung -> 400", r.status === 400 && r.json?.error === "Thiếu nội dung mẫu.");
     r = await api("PUT", "/fb/template", { template: "x".repeat(6001) });

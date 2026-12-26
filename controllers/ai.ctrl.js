@@ -39,6 +39,8 @@ function aiConf() {
     // Fanpage + mẫu bài đăng (controllers/ai-post.ctrl.js). Phải trả về ở đây để lưu cài đặt AI không làm mất.
     facebook: raw.facebook && typeof raw.facebook === "object" ? raw.facebook : {},
     fb_template: typeof raw.fb_template === "string" ? raw.fb_template : "",
+    fb_extra_templates: Array.isArray(raw.fb_extra_templates) ? raw.fb_extra_templates : [],
+    fb_use: typeof raw.fb_use === "string" ? raw.fb_use : "main",
   };
 }
 function saveAiConf(conf) {
@@ -302,7 +304,7 @@ exports.chat = async (req, res) => {
   if (!history) return res.status(400).json({ error: "Thiếu câu hỏi." });
   await images.attach(history); // tên ảnh -> dữ liệu ảnh cho AI xem
   // Lời dặn chung + cách viết bài Facebook theo mẫu của cửa hàng
-  const system = `${SYSTEM}\n\n${fb.fbPrompt(aiConf().fb_template)}`;
+  const system = `${SYSTEM}\n\n${fb.templatePrompt(aiConf(), history)}`;
   return streamAnswer(req, res, { history, system });
 };
 

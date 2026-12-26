@@ -447,6 +447,7 @@ exports.updateInvoiceField = async (req, res) => {
     ];
 
     await connection.beginTransaction();
+    let moneyChanged = false;
 
     // 2a. SỬA NGÀY HÓA ĐƠN: "YYYY-MM-DD HH:mm" (hoặc có chữ T ở giữa); phiếu thu bán hàng trong sổ quỹ đi theo
     if (field === "created_at") {
@@ -555,9 +556,13 @@ exports.updateInvoiceField = async (req, res) => {
         if (field === "qty") {
           // Bán thêm/bớt -> trừ/cộng lại tồn kho tương ứng
           const [[old]] = await connection.query(
-            `SELECT qty, product_sku, invoice_id, is_service FROM invoice_details WHERE id = ?`,
+            `SELECT qty, product_sku, invoice_id, is_service, serials FROM invoice_details WHERE id = ?`,
             [id]
           );
+          // Dòng có Serial: đổi số lượng ở đây sẽ lệch với Serial đã xuất
+          if (old && !old.is_service && String(old.serials || "").trim() && parsedValue !== Number(old.qty)) {
+            throw new Error("Món này bán theo Serial, không đổi số lượng ở đây. Hãy dùng Trả hàng, hoặc lập đơn mới cho phần bán thêm.");
+          }
           if (old && !old.is_service) { // dịch vụ không trừ / cộng kho
             const diff = parsedValue - Number(old.qty);
             if (diff !== 0) {
@@ -605,21 +610,55 @@ exports.updateInvoiceField = async (req, res) => {
       const newSubTotal = totals[0].new_sub_total || 0;
 
       // Lấy chiết khấu hiện tại
-      const [invInfo] = await connection.query(`SELECT discount, vat_amount FROM invoices WHERE id = ?`, [currentInvoiceId]);
+      // final_total ở đây vẫn là số CŨ (chưa cập nhật)
+      const [invInfo] = await connection.query(
+        `SELECT discount, vat_amount, final_total, paid_amount, payment_method, customer_name FROM invoices WHERE id = ? FOR UPDATE`,
+        [currentInvoiceId]
+      );
       const currentDiscount = Number(invInfo[0].discount) || 0;
       const vat = Number(invInfo[0].vat_amount) || 0;
 
       // Tính tổng cuối cùng (không cho phép âm)
       const newFinalTotal = Math.max(Number(newSubTotal) - currentDiscount + vat, 0);
 
-      // Cập nhật lại vào hóa đơn + tính lại công nợ (nợ = tổng - đã trả)
+      // Đơn trả đủ (không ghi nợ) thì vẫn là trả đủ: số đã trả và Sổ quỹ đi theo tổng mới.
+      // Đơn ghi nợ: giữ số đã trả, phần chênh vào công nợ.
+      const { final_total: oldFinal, paid_amount, payment_method, customer_name } = invInfo[0];
+      const oldPaid = Number(paid_amount) || 0;
+      const isDebt = /nợ/i.test(payment_method || "");
+      if (isDebt && newFinalTotal < oldPaid) {
+        throw new Error(`Khách đã trả ${oldPaid.toLocaleString("vi-VN")}đ, tổng mới không được thấp hơn. Hãy dùng Trả hàng để hoàn tiền.`);
+      }
+      const paid = !isDebt && oldPaid === Number(oldFinal) ? newFinalTotal : oldPaid;
+
       await connection.query(
-        `UPDATE invoices SET sub_total = ?, final_total = ?, debt_amount = GREATEST(? - paid_amount, 0) WHERE id = ?`,
-        [newSubTotal, newFinalTotal, newFinalTotal, currentInvoiceId]
+        `UPDATE invoices SET sub_total = ?, final_total = ?, paid_amount = ?, debt_amount = GREATEST(? - ?, 0) WHERE id = ?`,
+        [newSubTotal, newFinalTotal, paid, newFinalTotal, paid, currentInvoiceId]
       );
+
+      // Sổ quỹ: chỉnh phiếu thu lúc bán theo phần chênh (các dòng hoàn tiền trả hàng giữ nguyên)
+      const delta = paid - oldPaid;
+      if (delta !== 0) {
+        const [[sale]] = await connection.query(
+          `SELECT id, amount FROM cash_entries WHERE ref_type = 'invoice' AND ref_id = ? AND kind = 'SALE' ORDER BY id LIMIT 1`,
+          [currentInvoiceId]
+        );
+        if (sale && Number(sale.amount) + delta > 0) {
+          await connection.query("UPDATE cash_entries SET amount = amount + ? WHERE id = ?", [delta, sale.id]);
+        } else if (sale) {
+          await connection.query("DELETE FROM cash_entries WHERE id = ?", [sale.id]);
+        } else if (delta > 0) {
+          await cashbook.record(connection, "SALE", {
+            amount: delta, method: payment_method, partner: customer_name,
+            ref_type: "invoice", ref_id: Number(currentInvoiceId), ref_code: `HĐ #${currentInvoiceId}`,
+          });
+        }
+        moneyChanged = true;
+      }
     }
 
     await connection.commit();
+    if (moneyChanged) cashbook.notify(req);
     res.json({ success: true, message: "Cập nhật thành công!" });
 
   } catch (err) {

@@ -55,6 +55,8 @@ function fbPublic() {
     connected_at: f.connected_at || null,
     template: c.fb_template || fb.DEFAULT_TEMPLATE,
     custom_template: !!c.fb_template,
+    extra_templates: c.fb_extra_templates,
+    use: c.fb_use,
   };
 }
 
@@ -135,6 +137,35 @@ exports.saveTemplate = (req, res) => {
   if (t.length > 6000) return res.status(400).json({ error: "Mẫu quá dài (tối đa 6000 ký tự)." });
   const c = aiConf();
   c.fb_template = t === fb.DEFAULT_TEMPLATE ? "" : t; // trống / giống mẫu gốc = dùng mẫu gốc
+  try {
+    saveAiConf(c);
+    res.json(fbPublic());
+  } catch (err) {
+    res.status(500).json({ error: "Không ghi được lan-config.json: " + err.message });
+  }
+};
+
+// { templates: [{ id, name, text }], use } — lưu cả danh sách mẫu tự thêm + mẫu AI đang dùng
+exports.saveTemplates = (req, res) => {
+  const list = req.body?.templates;
+  if (!Array.isArray(list) || list.length > 20) return res.status(400).json({ error: "Tối đa 20 mẫu thêm." });
+  const clean = [];
+  for (const t of list) {
+    const id = String(t?.id || "");
+    const name = String(t?.name || "").trim().slice(0, 60);
+    const text = String(t?.text || "").replace(/\r\n/g, "\n").trim();
+    if (!/^[a-z0-9]{1,20}$/i.test(id) || id === "main" || id === "random" || id === "auto" || clean.some((x) => x.id === id)) {
+      return res.status(400).json({ error: "Mã mẫu không hợp lệ." });
+    }
+    if (!name) return res.status(400).json({ error: "Mẫu chưa có tên." });
+    if (!text) return res.status(400).json({ error: `Mẫu "${name}" đang trống.` });
+    if (text.length > 6000) return res.status(400).json({ error: `Mẫu "${name}" quá dài (tối đa 6000 ký tự).` });
+    clean.push({ id, name, text });
+  }
+  const c = aiConf();
+  const use = String(req.body?.use || "main");
+  c.fb_extra_templates = clean;
+  c.fb_use = use === "random" || use === "auto" || clean.some((x) => x.id === use) ? use : "main";
   try {
     saveAiConf(c);
     res.json(fbPublic());

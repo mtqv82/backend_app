@@ -364,6 +364,74 @@ const code6 = (day) => day.slice(2).replace(/-/g, "");
     await pool.query("UPDATE products SET cost_price = ? WHERE sku = 'CPU-001'", [before.cost_price]);
     await pool.query("DELETE FROM cash_entries WHERE ref_type = 'purchase' AND ref_id = ?", [pid]);
 
+    // ---------------- Sửa phiếu: đổi sang sản phẩm khác / đổi tên ----------------
+    const cpu0 = await prodOf("CPU-001");
+    const ram0 = await prodOf("RAM-001");
+    r = await call("POST", "/purchases", { type: "PURCHASE", partner: { name: "NCC Đổi" }, items: [{ sku: "CPU-001", serials: "SW-1, SW-2", cost_price: 2000000 }] });
+    const swapId = r.data.id;
+    line = (await call("GET", `/purchases/${swapId}`)).data.items[0];
+    r = await call("PUT", `/purchases/${swapId}`, { items: [{ id: line.id, sku: "RAM-001", name: "tên gõ dở" }] });
+    let swapped = (await call("GET", `/purchases/${swapId}`)).data;
+    let cpu = await prodOf("CPU-001");
+    let ram = await prodOf("RAM-001");
+    sn = (await pool.query("SELECT product_sku FROM product_serials WHERE po_id = ?", [swapId]))[0];
+    check(
+      "Đổi món sang sản phẩm khác: tồn kho, serial, dòng phiếu đi theo",
+      r.status === 200 && cpu.stock === cpu0.stock && ram.stock === ram0.stock + 2 && sn.length === 2 && sn.every((x) => x.product_sku === "RAM-001") && swapped.items[0].product_sku === "RAM-001" && swapped.items[0].product_name !== "tên gõ dở" && /Đổi món/.test(swapped.edits[0].changes),
+      [r, cpu0, cpu, ram0, ram, sn, swapped],
+    );
+    r = await call("PUT", `/purchases/${swapId}`, { items: [{ id: line.id, sku: "KHONG-CO" }] });
+    check("Đổi sang mã không có: từ chối", r.status === 400, r);
+    const oldName = swapped.items[0].product_name;
+    r = await call("PUT", `/purchases/${swapId}`, { items: [{ id: line.id, name: "RAM tên mới" }] });
+    const [[renamed]] = await pool.query("SELECT name FROM products WHERE sku = 'RAM-001'");
+    check("Đổi tên món có sẵn trong kho: tên sản phẩm đổi theo", r.status === 200 && renamed.name === "RAM tên mới", [r, renamed]);
+    r = await call("POST", `/purchases/${swapId}/cancel`);
+    ram = await prodOf("RAM-001");
+    check("Đổi món xong vẫn hủy được", r.status === 200 && ram.stock === ram0.stock, [r, ram]);
+    await pool.query("UPDATE products SET name = ?, cost_price = ? WHERE sku = 'RAM-001'", [oldName, ram0.cost_price]);
+    await pool.query("UPDATE products SET cost_price = ? WHERE sku = 'CPU-001'", [cpu0.cost_price]);
+    await pool.query("DELETE FROM cash_entries WHERE ref_type = 'purchase' AND ref_id = ?", [swapId]);
+
+    // ---------------- Sửa giá / số lượng / chiết khấu đơn đã bán: sổ quỹ đi theo ----------------
+    {
+      const snap = async (inv) => {
+        const [[i]] = await pool.query("SELECT final_total, paid_amount, debt_amount FROM invoices WHERE id = ?", [inv]);
+        const rows = await entriesOf("ref_type = 'invoice' AND ref_id = ? AND kind = 'SALE'", [inv]);
+        return { total: Number(i.final_total), paid: Number(i.paid_amount), debt: Number(i.debt_amount), book: rows.reduce((s, x) => s + Number(x.amount), 0), rows: rows.length };
+      };
+      const edit = (id, field, value) => call("PUT", `/invoices/${id}/field`, { field, value });
+      const same = (s, total, paid, debt, book) => s.total === total && s.paid === paid && s.debt === debt && s.book === book;
+
+      const sv = (await sell([["NOCOST-001", 1, 100000]])).data.invoiceId;
+      const [[svLine]] = await pool.query("SELECT id FROM invoice_details WHERE invoice_id = ?", [sv]);
+      r = await edit(svLine.id, "price", "150.000");
+      let s = await snap(sv);
+      check("Tăng giá đơn trả đủ: không thành nợ, sổ quỹ tăng theo", r.status === 200 && same(s, 150000, 150000, 0, 150000) && s.rows === 1, [r, s]);
+      r = await edit(sv, "discount", "30.000");
+      s = await snap(sv);
+      check("Thêm chiết khấu: sổ quỹ giảm theo", r.status === 200 && same(s, 120000, 120000, 0, 120000), [r, s]);
+
+      const dv = (await sell([["NOCOST-001", 1, 500000]], "Nợ / Trả chậm", { cusName: "Khách Sửa", cusPhone: "0933333333" }, 200000)).data.invoiceId;
+      const [[dvLine]] = await pool.query("SELECT id FROM invoice_details WHERE invoice_id = ?", [dv]);
+      r = await edit(dvLine.id, "price", "600000");
+      s = await snap(dv);
+      check("Đơn ghi nợ tăng giá: phần chênh vào nợ, sổ quỹ giữ nguyên", r.status === 200 && same(s, 600000, 200000, 400000, 200000), [r, s]);
+      r = await edit(dvLine.id, "price", "100000");
+      s = await snap(dv);
+      check("Đơn ghi nợ: không cho tổng thấp hơn số đã trả", r.status !== 200 && same(s, 600000, 200000, 400000, 200000), [r, s]);
+
+      await pool.query("UPDATE invoice_details SET serials = 'SN-X' WHERE id = ?", [svLine.id]);
+      r = await edit(svLine.id, "qty", "2");
+      check("Dòng có Serial: không cho đổi số lượng", r.status !== 200 && /Serial/.test(r.data.error), r);
+
+      for (const id of [sv, dv]) {
+        await pool.query("DELETE FROM cash_entries WHERE ref_type = 'invoice' AND ref_id = ?", [id]);
+        await pool.query("DELETE FROM invoice_details WHERE invoice_id = ?", [id]);
+        await pool.query("DELETE FROM invoices WHERE id = ?", [id]);
+      }
+    }
+
     // ---------------- Trả nợ nhà cung cấp ----------------
     r = await call("POST", "/purchases", { type: "PURCHASE", partner: { name: "NCC Nợ" }, items: [{ sku: "CPU-001", qty: 1, cost_price: 1000000 }], paid_amount: 200000 });
     const debtPo = r.data.id;

@@ -359,7 +359,8 @@ exports.cancelPurchase = async (req, res) => {
 };
 
 // ================== SỬA PHIẾU (ghi lại máy nào sửa, IP, lúc nào, sửa gì) ==================
-// body: { partner, note, payment_method, paid_amount, items: [{ id, qty, cost_price, serials, name, remove }], edit_count }
+// body: { partner, note, payment_method, paid_amount, items: [{ id, sku, qty, cost_price, serials, name, remove }], edit_count }
+// sku khác mã đang có trên dòng -> đổi dòng đó sang sản phẩm khác trong kho; chỉ gửi name -> đổi tên sản phẩm.
 // Tồn kho, giá vốn, serial, thẻ kho và sổ quỹ đi theo. Muốn thêm món mới thì lập phiếu khác.
 const vnd = (n) => Number(n || 0).toLocaleString("vi-VN");
 
@@ -420,6 +421,17 @@ exports.updatePurchase = async (req, res) => {
       if (!rows.some((r) => r.id === id)) throw new Error("Có món hàng không thuộc phiếu này.");
     }
 
+    // Dòng đổi sang sản phẩm khác đã có trong kho
+    const targets = new Map();
+    for (const row of rows) {
+      const it = wanted.get(row.id);
+      const sku = String(it?.sku || "").trim();
+      if (!sku || it.remove || sku === row.product_sku) continue;
+      const [[p]] = await conn.query("SELECT sku, name, item_condition FROM products WHERE sku = ? FOR UPDATE", [sku]);
+      if (!p) throw new Error(`Không tìm thấy mã ${sku} trong kho.`);
+      targets.set(row.id, p);
+    }
+
     const plan = rows.map((row) => {
       const it = wanted.get(row.id) || {};
       const oldSerials = splitSerials(row.serials);
@@ -437,14 +449,18 @@ exports.updatePurchase = async (req, res) => {
       if (!remove && qty <= 0) throw new Error(`${label}: số lượng phải lớn hơn 0.`);
       if (cost < 0) throw new Error(`${label}: giá nhập không hợp lệ.`);
       if (new Set(serials.map((s) => s.toLowerCase())).size !== serials.length) throw new Error(`${label}: Serial bị nhập trùng.`);
-      const name = row.is_new_product && !remove && it.name !== undefined ? String(it.name).trim() || row.product_name : row.product_name;
+      const target = targets.get(row.id) || null;
+      let name = row.product_name;
+      if (target) name = target.name;
+      else if (!remove && it.name !== undefined) name = String(it.name).trim() || row.product_name;
       const lower = (list) => new Set(list.map((s) => s.toLowerCase()));
       const had = lower(oldSerials);
       const has = lower(serials);
       return {
-        row, remove, qty, cost, serials, name,
-        removedSn: oldSerials.filter((s) => !has.has(s.toLowerCase())),
-        addedSn: serials.filter((s) => !had.has(s.toLowerCase())),
+        row, remove, qty, cost, serials, name, target,
+        // Đổi sản phẩm: gỡ hết serial khỏi mã cũ rồi nhập lại vào mã mới
+        removedSn: target ? oldSerials : oldSerials.filter((s) => !has.has(s.toLowerCase())),
+        addedSn: target ? serials : serials.filter((s) => !had.has(s.toLowerCase())),
       };
     });
     if (plan.every((p) => p.remove)) throw new Error("Phiếu phải còn ít nhất 1 món. Muốn bỏ hết thì dùng Hủy phiếu.");
@@ -463,13 +479,32 @@ exports.updatePurchase = async (req, res) => {
 
     let total = 0;
     for (const p of plan) {
-      const { row } = p;
-      const sku = row.product_sku;
+      const { row, target } = p;
+      const sku = target ? target.sku : row.product_sku;
       const delta = p.qty - row.qty;
       const oldCost = Number(row.cost_price);
       total += p.qty * p.cost;
 
-      if (delta !== 0 || p.cost !== oldCost) {
+      if (target) {
+        // Trừ khỏi mã cũ (bỏ luôn phần giá vốn của phiếu), cộng vào mã mới
+        const [[from]] = await conn.query("SELECT stock, cost_price FROM products WHERE sku = ? FOR UPDATE", [row.product_sku]);
+        const fromStock = Number(from?.stock) || 0;
+        if (!from || fromStock < row.qty) {
+          throw new Error(`"${row.product_name}" đã bán bớt hoặc bị xóa, không đổi sang sản phẩm khác được.`);
+        }
+        const left = fromStock - row.qty;
+        let fromAvg = Number(from.cost_price) || 0;
+        if (left > 0) fromAvg = Math.max(0, Math.round((fromStock * fromAvg - row.qty * oldCost) / left));
+        await conn.query("UPDATE products SET stock = ?, cost_price = ? WHERE sku = ?", [left, fromAvg, row.product_sku]);
+        await logMovement(conn, { sku: row.product_sku, change: -row.qty, type: "PURCHASE_EDIT", refType: "purchase", refId: po.id, note: `Sửa ${po.code}: đổi sang ${sku}` });
+
+        const [[to]] = await conn.query("SELECT stock, cost_price FROM products WHERE sku = ? FOR UPDATE", [sku]);
+        const toStock = Math.max(0, Number(to.stock) || 0);
+        const toAvg = toStock > 0 ? Math.round((toStock * Number(to.cost_price || 0) + p.qty * p.cost) / (toStock + p.qty)) : p.cost;
+        await conn.query("UPDATE products SET stock = stock + ?, cost_price = ? WHERE sku = ?", [p.qty, toAvg, sku]);
+        await logMovement(conn, { sku, change: p.qty, type: "PURCHASE_EDIT", refType: "purchase", refId: po.id, note: `Sửa ${po.code}: đổi từ ${row.product_sku}` });
+        if (supplierId) await conn.query("UPDATE products SET supplier_id = ? WHERE sku = ?", [supplierId, sku]);
+      } else if (delta !== 0 || p.cost !== oldCost) {
         const [[prod]] = await conn.query("SELECT stock, cost_price FROM products WHERE sku = ? FOR UPDATE", [sku]);
         if (!prod) {
           if (delta !== 0) throw new Error(`"${row.product_name}" đã bị xóa khỏi kho, không sửa số lượng được.`);
@@ -503,7 +538,8 @@ exports.updatePurchase = async (req, res) => {
         continue;
       }
       const label = `"${row.product_name}"`;
-      diff(`${label} tên`, row.product_name, p.name);
+      if (target) changes.push(`Đổi món ${label} (${row.product_sku}) → "${target.name}" (${target.sku})`);
+      else diff(`${label} tên`, row.product_name, p.name);
       diff(`${label} số lượng`, row.qty, p.qty);
       diff(`${label} giá nhập`, vnd(oldCost), vnd(p.cost));
       diff(`${label} serial`, row.serials, p.serials.join(", "));
@@ -511,7 +547,11 @@ exports.updatePurchase = async (req, res) => {
         "UPDATE purchase_order_items SET product_name = ?, qty = ?, cost_price = ?, serials = ? WHERE id = ?",
         [p.name, p.qty, p.cost, p.serials.join(", ") || null, row.id],
       );
-      if (p.name !== row.product_name) await conn.query("UPDATE products SET name = ? WHERE sku = ?", [p.name, sku]);
+      if (target) {
+        await conn.query("UPDATE purchase_order_items SET product_sku = ?, item_condition = ?, is_new_product = 0 WHERE id = ?", [
+          sku, target.item_condition, row.id,
+        ]);
+      } else if (p.name !== row.product_name) await conn.query("UPDATE products SET name = ? WHERE sku = ?", [p.name, sku]);
       if (supplierId && supplierId !== po.supplier_id) await conn.query("UPDATE products SET supplier_id = ? WHERE sku = ?", [supplierId, sku]);
     }
 

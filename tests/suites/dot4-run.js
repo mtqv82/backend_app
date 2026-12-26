@@ -310,13 +310,6 @@ async function digestTests() {
   let s = await notify.digestTick(at(9));
   check("không có gì đáng báo: không gửi", s.length === 0, s);
 
-  await pool.query("UPDATE store_settings SET low_stock_limit = 3 WHERE id = 1").catch(() => {});
-  const [[st]] = await pool.query("SELECT COUNT(*) n FROM store_settings WHERE id = 1");
-  if (!st.n) await pool.query("INSERT INTO store_settings (id, low_stock_limit) VALUES (1, 3)");
-  await pool.query(
-    `INSERT INTO products (sku, name, stock) VALUES ('T-L1', 'Chuột test', 2), ('T-L2', 'Phím test', 1),
-     ('T-OK', 'RAM test', 50), ('T-OUT', 'Hết test', 0)`,
-  );
   await pool.query(
     `INSERT INTO repair_tickets (code, customer_name, device, issue, promised_at, status) VALUES
      ('SC-T-1', 'Anh Nam', 'Laptop Dell', 'Không lên', CURDATE() - INTERVAL 2 DAY, 'REPAIRING'),
@@ -327,25 +320,20 @@ async function digestTests() {
   await pool.query("INSERT INTO invoices (customer_id, final_total, paid_amount, debt_amount, created_at) VALUES (?, 500000, 0, 500000, NOW() - INTERVAL 40 DAY), (?, 300000, 0, 300000, NOW() - INTERVAL 2 DAY)", [c.insertId, c.insertId]);
 
   s = await notify.digestTick(at(9));
-  check("sau 8h: gửi đủ 3 loại", ["ton-kho", "sua-qua-hen", "cong-no"].every((x) => s.includes(x)), s);
-  const [rows] = await pool.query("SELECT type, level, title, body, link FROM thong_bao WHERE type IN ('ton-kho','sua-qua-hen','cong-no')");
+  check("sau 8h: gửi đủ 2 loại, không còn báo sắp hết hàng", s.length === 2 && ["sua-qua-hen", "cong-no"].every((x) => s.includes(x)), s);
+  const [rows] = await pool.query("SELECT type, level, title, body, link FROM thong_bao WHERE type IN ('sua-qua-hen','cong-no')");
   const by = Object.fromEntries(rows.map((x) => [x.type, x]));
-  check("hàng sắp hết: 2 món (bỏ món hết hẳn / còn nhiều)", /^2 sản phẩm/.test(by["ton-kho"]?.title) && /Chuột test/.test(by["ton-kho"].body) && !/RAM test|Hết test/.test(by["ton-kho"].body), by["ton-kho"]);
   check("sửa quá hẹn: 1 phiếu đang sửa (bỏ phiếu đã xong / chưa tới hẹn)", /^1 phiếu/.test(by["sua-qua-hen"]?.title) && /SC-T-1/.test(by["sua-qua-hen"].body), by["sua-qua-hen"]);
   check("nợ quá 30 ngày: chỉ tính hóa đơn cũ (500.000đ)", /^1 khách/.test(by["cong-no"]?.title) && /500\.000/.test(by["cong-no"].title) && !/800\.000/.test(by["cong-no"].title), by["cong-no"]);
-  check("có link mở đúng trang", by["ton-kho"]?.link === "page-inventory" && by["sua-qua-hen"]?.link === "page-services" && by["cong-no"]?.link === "page-customers");
+  check("có link mở đúng trang", by["sua-qua-hen"]?.link === "page-services" && by["cong-no"]?.link === "page-customers");
   check("tóm tắt không gửi Telegram", !sent.some((t) => /sắp hết|quá ngày hẹn|nợ quá/.test(t)), sent);
   s = await notify.digestTick(at(10));
   check("trong ngày chạy lại: không gửi trùng", s.length === 0, s);
   // 2 máy chạy cùng lúc (cùng database): chỉ 1 máy gửi
-  await pool.query("DELETE FROM thong_bao WHERE type IN ('ton-kho','sua-qua-hen','cong-no')");
+  await pool.query("DELETE FROM thong_bao WHERE type IN ('sua-qua-hen','cong-no')");
   const both = await Promise.all([notify.digestTick(at(9)), notify.digestTick(at(9)), notify.digestTick(at(9))]);
-  const [[cnt]] = await pool.query("SELECT COUNT(*) n FROM thong_bao WHERE type IN ('ton-kho','sua-qua-hen','cong-no')");
-  check("3 máy chạy cùng lúc: mỗi loại chỉ 1 thông báo", Number(cnt.n) === 3, { both, n: cnt.n });
-  await pool.query("UPDATE store_settings SET low_stock_limit = 0 WHERE id = 1");
-  await pool.query("DELETE FROM thong_bao WHERE type = 'ton-kho'");
-  s = await notify.digestTick(at(9));
-  check("mức cảnh báo tồn kho = 0 (tắt): không báo hàng sắp hết", !s.includes("ton-kho"), s);
+  const [[cnt]] = await pool.query("SELECT COUNT(*) n FROM thong_bao WHERE type IN ('sua-qua-hen','cong-no')");
+  check("3 máy chạy cùng lúc: mỗi loại chỉ 1 thông báo", Number(cnt.n) === 2, { both, n: cnt.n });
 }
 
 (async () => {

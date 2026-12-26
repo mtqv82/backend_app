@@ -54,6 +54,36 @@ ${t}
 """`;
 }
 
+// ---------- Nhiều mẫu bài đăng ----------
+// fb_template = mẫu chính; fb_extra_templates = [{ id, name, text }] do cửa hàng tự thêm; fb_use = "main" | id | "random" | "auto"
+const randomByChat = new Map(); // câu đầu của cuộc trò chuyện -> mẫu đã bốc, để hỏi tiếp không bị đổi mẫu
+
+function pickTemplate(conf, history = []) {
+  const extras = conf.fb_extra_templates || [];
+  if (conf.fb_use !== "random") return extras.find((t) => t.id === conf.fb_use)?.text ?? conf.fb_template;
+  const all = [conf.fb_template, ...extras.map((t) => t.text)];
+  const key = JSON.stringify(history[0]?.content ?? "").slice(0, 2000);
+  const isNew = history.length <= 1;
+  if (isNew || !randomByChat.has(key)) {
+    randomByChat.delete(key);
+    randomByChat.set(key, Math.floor(Math.random() * all.length));
+    if (randomByChat.size > 200) randomByChat.delete(randomByChat.keys().next().value);
+  }
+  return all[randomByChat.get(key) % all.length];
+}
+
+/** Lời dặn viết bài theo cài đặt mẫu. "auto" = đưa AI xem tất cả mẫu kèm tên để tự chọn mẫu hợp nhất */
+function templatePrompt(conf, history) {
+  const extras = conf.fb_extra_templates || [];
+  if (conf.fb_use !== "auto" || !extras.length) return fbPrompt(pickTemplate(conf, history));
+  const all = [{ name: "Mẫu chính", text: conf.fb_template || DEFAULT_TEMPLATE }, ...extras];
+  const rules = fbPrompt("-").split("\n\nBÀI MẪU:")[0];
+  return `${rules}
+- Có NHIỀU bài mẫu bên dưới, mỗi mẫu có tên. Tự chọn MỘT mẫu hợp nhất với bài cần viết (loại hàng, hàng mới hay cũ, có khuyến mãi không, người dùng muốn giọng nào) rồi chỉ bám theo mẫu đó, không trộn các mẫu. Người dùng nêu tên mẫu thì dùng đúng mẫu đó. Ngoài khối bài đăng ghi ngắn gọn đã dùng mẫu nào.
+
+${all.map((t) => `BÀI MẪU "${t.name}":\n"""\n${t.text}\n"""`).join("\n\n")}`;
+}
+
 // ---------- Graph API ----------
 /** kind: token (mã sai/hết hạn) | perm (thiếu quyền) | app (App ID/Secret sai) | rate | spam | network | other */
 class FbError extends Error {
@@ -171,4 +201,4 @@ async function postToPage({ page_id, token, app_secret }, { message, files = [] 
   return { id: String(r.id), url: `https://www.facebook.com/${r.id}` };
 }
 
-module.exports = { DEFAULT_TEMPLATE, fbPrompt, connect, postToPage, FbError, translate, GRAPH };
+module.exports = { DEFAULT_TEMPLATE, fbPrompt, pickTemplate, templatePrompt, connect, postToPage, FbError, translate, GRAPH };

@@ -18,6 +18,7 @@ router.post("/fb/connect", post.connectFb);
 router.post("/fb/select", post.selectFbPage);
 router.post("/fb/disconnect", post.disconnectFb);
 router.put("/fb/template", post.saveTemplate);
+router.put("/fb/templates", post.saveTemplates);
 router.post("/fb/post", post.postFb);
 
 module.exports = router;
